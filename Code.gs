@@ -20,7 +20,7 @@ const NCR_HEAD = [['no', 'NO'], ['done', '처리완료'], ['action', '조치사�
 const NCR_FIELDS = ['action', 'date', 'due', 'project', 'item', 'partNo', 'qty', 'vendor', 'defect', 'finder', 'owner', 'content', 'note'];
 
 // 제조 (manufacturing) track: same row structure as Steps, stored in MfgSteps
-const MFG_STEPS = [
+let MFG_STEPS = [ // 관리자 메뉴 공정 편집 시 Script Property STEP_DEFS_MFG 가 우선
   { no: 1,  name: '자재입고',          file: false },
   { no: 2,  name: '로봇 조립',         file: false },
   { no: 3,  name: '로봇 배선',         file: false },
@@ -41,7 +41,7 @@ const MFG_OLD_NAMES = { '자재입고': 1, '로봇조립': 2, '로봇 조립': 2
 const STATUSES = ['대기', '진행', '조치중', '완료', '보류', '생략'];
 const DONE_LIKE = ['완료', '생략'];
 
-let STEPS = [
+let STEPS = [ // 관리자 메뉴 공정 편집 시 Script Property STEP_DEFS_QA 가 우선 (loadStepDefs_)
   { no: 1,  name: 'QC검수',                 file: false },
   { no: 2,  name: 'QC검수 조치확인',         file: false },
   { no: 3,  name: 'FAT 셋업',               file: false },
@@ -53,7 +53,7 @@ let STEPS = [
   { no: 9,  name: 'X1/X2 핸드레벨 촬영',     file: true },
   { no: 10, name: '물방울 JIG 레벨 촬영',    file: true },
   { no: 11, name: '로봇 배선 해체(제조)',    file: false },
-  { no: 12, name: '패킹 서류 스캔 및 인쇄',  file: true,  par: 'A', checks: ['QC시트', 'IO시트'] }, // par: same key = parallel group; checks: confirmation boxes
+  { no: 12, name: '패킹 서류 스캔 및 인쇄',  file: true,  par: 'A', checks: ['QC시트', 'IO시트'], pack: true }, // par: same key = parallel group; checks: confirmation boxes; pack: 패킹 칸 배치 기준 공정
   { no: 13, name: '클리닝(제조)',            file: false, par: 'A' },
   { no: 14, name: '패킹리스트(영업) 확인',   file: false, par: 'A' },
   { no: 15, name: '출하사진 촬영',           file: true,  par: 'A' },
@@ -145,6 +145,15 @@ function useWs_(ws) {
   WS = ws === 'dev' ? 'dev' : 'track';
   DB_ = null;
   if (WS === 'dev') { STEPS = DEV_STEPS; DEFAULT_LAYOUT = DEV_LAYOUT; PACK_MIN_STEP = 99; REF_FILTER_TEXT = '개발'; }
+  else loadStepDefs_();
+}
+// 트랙: 관리자 메뉴에서 편집한 공정 목록 (Script Properties STEP_DEFS_QA / STEP_DEFS_MFG, JSON) — 없으면 코드 기본값
+function loadStepDefs_() {
+  const props = PropertiesService.getScriptProperties();
+  try { const q = props.getProperty('STEP_DEFS_QA'); if (q) STEPS = JSON.parse(q); } catch (_) { /* keep defaults */ }
+  try { const m = props.getProperty('STEP_DEFS_MFG'); if (m) MFG_STEPS = JSON.parse(m); } catch (_) { /* keep defaults */ }
+  const pk = STEPS.find(d => d.pack);
+  PACK_MIN_STEP = pk ? pk.no : STEPS.length + 1;
 }
 const wsKey_ = (k) => (WS === 'dev' ? 'DEV_' + k : k); // script property names per workspace
 const curLayoutVersion_ = () => (WS === 'dev' ? DEV_LAYOUT_VERSION : LAYOUT_VERSION);
@@ -339,6 +348,7 @@ function adminAuth_(b) {
 function admin_(b, lock) {
   adminAuth_(b);
   if (b.action === 'adminCheck') return { status: adminStatus_() };
+  if (b.action === 'adminSetSteps') { lock.waitLock(30000); return Object.assign(adminSetSteps_(b), { status: adminStatus_() }); }
   if (b.action !== 'adminSetKey') throw new Error('Unknown action');
   const t = ADMIN_TARGETS[b.target];
   if (!t) throw new Error('변경할 비밀번호 종류가 올바르지 않습니다.');
@@ -348,6 +358,109 @@ function admin_(b, lock) {
   PropertiesService.getScriptProperties().setProperty(t.prop, v);
   history_(b.user, 'admin', null, null, t.label + ' 비밀번호 변경');
   return { status: adminStatus_() };
+}
+
+// ===== 관리자: 공정 편집 (트랙 품질 / 제조) =====
+// b.steps = [{ from: 기존 번호 | null(신규), name, par, file, measure, checks, pack }] (새 순서)
+// 공정 기록(Steps/MfgSteps)과 공정 번호를 쓰는 시트(Measures, MfgMeasures, Checks, FatGraphs)를 새 번호로 옮김 — 모두 백업 후 변경
+// 신규 공정 상태: 뒤 공정이 이미 시작됐거나 출하된 프로젝트는 '완료', 아니면 '대기' (기존 공정 추가 때와 같은 규칙)
+function adminSetSteps_(b) {
+  if (WS === 'dev') throw new Error('개발 사이트 공정은 이 메뉴에서 편집할 수 없습니다.');
+  const mfg = b.track === 'mfg';
+  const oldDefs = mfg ? MFG_STEPS : STEPS;
+  const list = Array.isArray(b.steps) ? b.steps : [];
+  if (list.length < 2 || list.length > 40) throw new Error('공정은 2~40개로 구성해야 합니다.');
+  const seen = {};
+  const items = list.map((x, i) => {
+    const name = String(x.name || '').trim().slice(0, 40);
+    if (!name) throw new Error((i + 1) + '번 공정 이름이 비어 있습니다.');
+    const from = x.from === null || x.from === undefined || x.from === '' ? null : Number(x.from);
+    if (from !== null) { if (!oldDefs[from - 1] || seen[from]) throw new Error('공정 매핑이 올바르지 않습니다. 화면을 새로고침한 뒤 다시 편집하세요.'); seen[from] = 1; }
+    const d = { no: i + 1, name: name, file: !!x.file };
+    const par = String(x.par || '').trim().toUpperCase().replace(/[^A-Z]/g, '').slice(0, 2);
+    if (par) d.par = par;
+    if (!mfg) {
+      if (x.measure) d.measure = true;
+      const ck = (Array.isArray(x.checks) ? x.checks : String(x.checks || '').split(',')).map(c => String(c).trim().slice(0, 20)).filter(Boolean).slice(0, 6);
+      if (ck.length) d.checks = ck;
+      if (x.pack) d.pack = true;
+    }
+    return { d: d, from: from };
+  });
+  const groups = {};
+  items.forEach(it => { if (it.d.par) (groups[it.d.par] = groups[it.d.par] || []).push(it.d.no); });
+  Object.keys(groups).forEach(k => {
+    const a = groups[k];
+    if (a.length < 2) throw new Error('병렬 그룹 ' + k + '에는 공정이 2개 이상 있어야 합니다.');
+    if (a[a.length - 1] - a[0] !== a.length - 1) throw new Error('병렬 그룹 ' + k + '의 공정은 서로 붙어 있어야 합니다.');
+  });
+  if (!mfg) {
+    const last = items[items.length - 1];
+    if (last.from !== oldDefs.length) throw new Error('마지막 공정(' + oldDefs[oldDefs.length - 1].name + ')은 맨 끝에 두어야 하며 삭제할 수 없습니다.');
+    if (last.d.par) throw new Error('마지막 공정은 병렬 그룹에 넣을 수 없습니다.');
+    if (items.filter(it => it.d.pack).length !== 1) throw new Error('패킹 칸 기준 공정을 1개 지정하세요.');
+  }
+  const map = {}; items.forEach(it => { if (it.from !== null) map[it.from] = it.d.no; });
+  const defs = items.map(it => it.d);
+  const ss = getDb_();
+  const stamp = Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyMMddHHmm');
+  const nProj = remapStepRows_(ss, mfg ? 'MfgSteps' : 'Steps', items, stamp);
+  if (!mfg) { // 측정값·체크·그래프는 품질 공정 번호 기준 (제조 측정값도 품질 측정 공정 번호 사용)
+    remapNoSheet_(ss, 'Measures', 1, map, stamp);
+    remapNoSheet_(ss, 'MfgMeasures', 1, map, stamp);
+    remapNoSheet_(ss, 'Checks', 1, map, stamp);
+    remapNoSheet_(ss, 'FatGraphs', 2, map, stamp);
+  }
+  PropertiesService.getScriptProperties().setProperty(mfg ? 'STEP_DEFS_MFG' : 'STEP_DEFS_QA', JSON.stringify(defs));
+  if (mfg) MFG_STEPS = defs; else { STEPS = defs; const pk = defs.find(d => d.pack); PACK_MIN_STEP = pk ? pk.no : defs.length + 1; }
+  const removed = oldDefs.filter(d => !map[d.no]).map(d => d.name);
+  const added = items.filter(it => it.from === null).map(it => it.d.name);
+  history_(b.user, 'steps', null, null, (mfg ? '제조' : '품질') + ' 공정 편집: ' + defs.length + '단계' + (added.length ? ' · 추가 ' + added.join(', ') : '') + (removed.length ? ' · 삭제 ' + removed.join(', ') : '') + ' (프로젝트 ' + nProj + '건, 백업 *_bak_' + stamp + ')');
+  return bootstrap_();
+}
+function remapStepRows_(ss, shName, items, stamp) {
+  const sh = ss.getSheetByName(shName); if (!sh) return 0;
+  const h = SHEETS.Steps; const I = k => h.indexOf(k);
+  const vals = sh.getDataRange().getValues(); vals.shift();
+  if (!vals.length) return 0;
+  sh.copyTo(ss).setName(shName + '_bak_' + stamp);
+  const pState = {}; readTable_('Projects').forEach(p => { pState[String(p.id)] = p.state; });
+  const byP = {}, order = [];
+  vals.forEach(r => { const id = String(r[0] || ''); if (!id) return; if (!byP[id]) { byP[id] = {}; order.push(id); } byP[id][Number(r[I('stepNo')])] = r.slice(0, h.length); });
+  const out = [];
+  order.forEach(id => {
+    const old = byP[id];
+    const rows = items.map(it => (it.from !== null && old[it.from] ? old[it.from].slice() : null));
+    rows.forEach((r, i) => {
+      if (r) return;
+      const later = pState[id] === 'shipped' || rows.slice(i + 1).some(q => q && String(q[I('status')]) !== '대기');
+      const n = h.map(() => ''); n[0] = id; n[I('status')] = later ? '완료' : '대기'; rows[i] = n;
+    });
+    rows.forEach((r, i) => {
+      const d = items[i].d; r[I('stepNo')] = d.no; r[I('stepName')] = d.name; r[I('fileRequired')] = d.file;
+      out.push(r.map(v => v instanceof Date ? fmtDate_(v) : (v === null || v === undefined ? '' : String(v))));
+    });
+  });
+  sh.getRange(2, 1, Math.max(sh.getMaxRows() - 1, 1), h.length).clearContent();
+  if (out.length) sh.getRange(2, 1, out.length, h.length).setNumberFormat('@').setValues(out);
+  return order.length;
+}
+// rows whose step number (column index col) was kept get the new number; rows of deleted steps are dropped (backup first)
+function remapNoSheet_(ss, name, col, map, stamp) {
+  const sh = ss.getSheetByName(name); if (!sh || sh.getLastRow() < 2) return;
+  const vals = sh.getDataRange().getValues(); const head = vals.shift(); const w = head.length;
+  let changed = false; const out = [];
+  vals.forEach(r => {
+    const no = Number(r[col]); if (!r[0] && !no) return;
+    const nn = map[no];
+    if (!nn) { changed = true; return; }
+    if (nn !== no) changed = true;
+    const o = r.map(v => v instanceof Date ? fmtDate_(v) : (v === null || v === undefined ? '' : String(v))); o[col] = String(nn); out.push(o);
+  });
+  if (!changed) return;
+  sh.copyTo(ss).setName(name + '_bak_' + stamp);
+  sh.getRange(2, 1, Math.max(sh.getMaxRows() - 1, 1), w).clearContent();
+  if (out.length) sh.getRange(2, 1, out.length, w).setNumberFormat('@').setValues(out);
 }
 
 // ===== Reference: project names =====
@@ -1328,14 +1441,15 @@ function migrateSteps_(stamp, prev) {
     rows.push(blank(id, k, after ? '완료' : '대기'));
   };
   const out = [];
+  const custom = !!PropertiesService.getScriptProperties().getProperty('STEP_DEFS_QA'); // 관리자 편집 목록이면 이름만 갱신
   order.forEach(id => {
     const rows = byP[id];
-    if (rows.length === 14) { // v1 -> v2
+    if (!custom && rows.length === 14) { // v1 -> v2
       insertAt(id, rows, 11);
       rows.push(blank(id, 16, pState[id] === 'shipped' ? '완료' : '대기'));
     }
-    if (rows.length === 16) insertAt(id, rows, 12); // v2 -> v3
-    if (prev < 5 && rows.length === 17) { // v4 -> v5: old 12 클리닝,13 패킹리스트,14 출하사진,15 서류 스캔 -> 13,14,15,12
+    if (!custom && rows.length === 16) insertAt(id, rows, 12); // v2 -> v3
+    if (!custom && prev < 5 && rows.length === 17) { // v4 -> v5: old 12 클리닝,13 패킹리스트,14 출하사진,15 서류 스캔 -> 13,14,15,12
       const map = { 12: 13, 13: 14, 14: 15, 15: 12 };
       rows.forEach(r => { const no = Number(r[I('stepNo')]); if (map[no]) r[I('stepNo')] = map[no]; });
       // moved-forward 서류 스캔: done when a later step (14+) already started (same rule as earlier inserts)

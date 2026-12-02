@@ -20,7 +20,7 @@
   const WS = (() => { let q = null; try { q = new URLSearchParams(location.search).get('ws'); } catch (_) { /* ignore */ } const v = q || LS.get('track.ws'); return WSS[v] ? v : 'track'; })();
   const DEV = WS === 'dev'; // 개발: 품질 dashboard + 프로젝트 관리 only, 8 slots, 장비 위치 instead of 전용 타입
   const wsKey = (k) => (DEV ? k.replace(/^track\./, 'dev.') : k);
-  const PACK_MIN_STEP = DEV ? 99 : 12;
+  let PACK_MIN_STEP = DEV ? 99 : 12; // 트랙: stepDefs 의 pack 공정 번호 (관리자 공정 편집 반영, render 때 갱신)
   const FINE = (() => { try { return matchMedia('(pointer: fine)').matches; } catch (_) { return true; } })(); // mouse/trackpad -> drag & drop on the board
 
   const $ = (s, el = document) => el.querySelector(s);
@@ -324,7 +324,15 @@
   }
 
   // ===================== Render =====================
+  function syncDefs() {
+    if (DEV || !state.data) return;
+    const d = state.data.stepDefs || []; const pk = d.find(x => x.pack);
+    PACK_MIN_STEP = pk ? pk.no : (d.length ? d.length + 1 : 12);
+  }
+  // FAT 프로젝트 목록 범위: 'FAT' 이름의 첫 공정 ~ 마지막 측정 공정 (기본 3~6)
+  const fatRange = () => { const d = (state.data && state.data.stepDefs) || []; const ms = d.filter(x => x.measure).map(x => x.no); if (!ms.length) return [3, 6]; const f = d.find(x => /FAT/i.test(x.name)); return [Math.min(f ? f.no : ms[0], ms[0]), Math.max(...ms)]; };
   function render(fromServer) {
+    syncDefs();
     if (!state.data) return;
     renderTabs();
     renderBoard();
@@ -339,7 +347,7 @@
     // FAT test project list: placed projects whose current step is 3~6 (FAT 셋업 ~ FAT 측정(AWC))
     // 품질: placed + current step 3~6 / 제조: placed (equipment or 배치예정존, not packing) with 제조 steps left
     if (window.FatTab || window.VibTab) (l => { if (window.FatTab) window.FatTab.setProjects(l); if (window.VibTab) window.VibTab.setProjects(l); })({
-      qa: Object.values(bySlot()).map(p => ({ p, i: projectInfo(p) })).filter(x => x.i.curNo >= 3 && x.i.curNo <= 6)
+      qa: Object.values(bySlot()).map(p => ({ p, i: projectInfo(p) })).filter(x => x.i.curNo >= fatRange()[0] && x.i.curNo <= fatRange()[1])
         .sort((a, b) => a.p.slot - b.p.slot).map(({ p, i }) => ({ name: p.projectName, label: `${slotName(p.slot)} · ${p.projectName} · ${i.cur.stepNo}. ${i.cur.stepName}` })),
       // 제조: 배치된 모든 프로젝트 (제조 완료 후 품질검수단·패킹 칸에 있어도 표시)
       mfg: Object.values(bySlot()).map(p => ({ p, i: projectInfo(vpM(p)), q: projectInfo(p) }))
@@ -1969,6 +1977,7 @@
     if (DEMO) {
       await new Promise(r => setTimeout(r, 150));
       if (body.adminKey !== admDemo.key) throw new Error('관리자 비밀번호가 올바르지 않습니다. (데모: 0000)');
+      if (body.action === 'adminSetSteps') return Object.assign(await Demo.post(body), { status: Object.assign({}, admDemo.status) });
       if (body.action === 'adminSetKey') {
         const v = String(body.newKey || '').trim(); if (v.length < 4 || v.length > 64) throw new Error('새 비밀번호는 4~64자로 입력하세요.');
         admDemo.status[body.target] = true; if (body.target === 'admin') admDemo.key = v;
@@ -2017,6 +2026,68 @@
     $('#mSlot').textContent = '불러오는 중…'; $('#mBody').innerHTML = '<div class="hint">확인 중…</div>'; openModal(true);
     adminPost({ action: 'adminCheck' }).then(j => renderAdmin(j.status)).catch(e => { toast(e.message, true); openAdmin(); });
   }
+  // ----- 공정 편집 (관리자) -----
+  const SE = { track: 'qa', st: null, rows: [], removed: [] };
+  const SE_PAR = ['', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'M'];
+  function openStepEditor(track, st) {
+    const defs = track === 'mfg' ? mfgDefs() : ((state.data && state.data.stepDefs) || []);
+    Object.assign(SE, { track, st, removed: [], rows: defs.map(d => ({ from: d.no, orig: d.name, name: d.name, par: d.par || '', file: !!d.file, measure: !!d.measure, checks: (d.checks || []).join(', '), pack: !!d.pack })) });
+    renderStepEditor();
+  }
+  function renderStepEditor(msgText, err) {
+    const qa = SE.track === 'qa'; const n = SE.rows.length;
+    $('#mSlot').textContent = '관리자 메뉴 · 공정 편집';
+    $('#mBody').innerHTML = `<div class="se-head"><b>${qa ? '품질' : '제조'} 공정 편집</b><span class="hint">${n}단계 · 병렬 공정은 붙어 있는 공정에 같은 글자(A, B…)를 지정</span></div>
+      <div class="se-list">${SE.rows.map((r, i) => { const lock = qa && i === n - 1;
+        return `<div class="se-row ${r.from == null ? 'new' : ''}" data-i="${i}"><span class="se-no">${i + 1}</span>
+          <div class="se-main"><input class="in se-name" data-sf="name" value="${esc(r.name)}" maxlength="40" placeholder="공정 이름">
+            <div class="se-opts"><label>병렬 <select class="in se-par" data-sf="par" ${lock ? 'disabled' : ''}>${SE_PAR.map(k => `<option value="${k}" ${r.par === k ? 'selected' : ''}>${k || '없음'}</option>`).join('')}</select></label>
+              ${qa ? `<label><input type="checkbox" data-sf="file" ${r.file ? 'checked' : ''}>파일</label><label><input type="checkbox" data-sf="measure" ${r.measure ? 'checked' : ''}>FAT 측정</label><label><input type="radio" name="sePack" data-sf="pack" ${r.pack ? 'checked' : ''} ${lock ? 'disabled' : ''}>패킹 칸 기준</label><input class="in se-ck" data-sf="checks" value="${esc(r.checks)}" placeholder="체크 항목 (쉼표 구분, 예: QC시트, IO시트)">` : ''}
+              <span class="se-tag ${r.from == null ? 'nw' : ''}">${r.from == null ? '신규' : `기존 ${r.from}번${r.orig !== r.name ? ` · ${esc(r.orig)}` : ''}`}</span></div></div>
+          <div class="se-act">${lock ? '<span class="hint">맨 끝 고정</span>' : `<button type="button" class="ib" data-se="up" ${i === 0 ? 'disabled' : ''} title="위로" aria-label="위로">↑</button><button type="button" class="ib" data-se="down" ${i >= n - 1 - (qa ? 1 : 0) ? 'disabled' : ''} title="아래로" aria-label="아래로">↓</button><button type="button" class="ib" data-se="add" title="아래에 공정 추가" aria-label="아래에 공정 추가">＋</button><button type="button" class="ib del" data-se="del" title="삭제" aria-label="삭제">×</button>`}</div></div>`; }).join('')}</div>
+      ${SE.removed.length ? `<div class="se-rm">삭제 예정: ${SE.removed.map(x => `<span>${x.from}. ${esc(x.name)} <button type="button" class="ib" data-se="undo" data-from="${x.from}" title="되살리기">↺</button></span>`).join('')}</div>` : ''}
+      <div class="hint adm-msg ${err ? 'err' : ''}" id="seMsg">${esc(msgText || '저장하면 모든 프로젝트의 공정 기록이 새 순서로 옮겨집니다. 새 공정은 뒤 공정이 이미 시작된 프로젝트에서 \'완료\', 나머지는 \'대기\'로 들어갑니다. 삭제한 공정의 기록은 백업 시트에만 남습니다.')}</div>
+      <div class="row-end"><button class="btn" id="seBack">돌아가기</button><button class="btn primary" id="seSave">저장</button></div>`;
+  }
+  function seValidate() {
+    const qa = SE.track === 'qa'; const rows = SE.rows;
+    const bad = rows.findIndex(r => !String(r.name).trim()); if (bad >= 0) return `${bad + 1}번 공정 이름이 비어 있습니다.`;
+    const g = {}; rows.forEach((r, i) => { if (r.par) (g[r.par] = g[r.par] || []).push(i); });
+    for (const k of Object.keys(g)) { const a = g[k]; if (a.length < 2) return `병렬 그룹 ${k}에는 공정이 2개 이상 있어야 합니다.`; if (a[a.length - 1] - a[0] !== a.length - 1) return `병렬 그룹 ${k}의 공정은 서로 붙어 있어야 합니다.`; }
+    if (qa && rows.filter(r => r.pack).length !== 1) return '패킹 칸 기준 공정을 1개 지정하세요.';
+    return '';
+  }
+  $('#mBody').addEventListener('input', e => { const f = e.target.dataset && e.target.dataset.sf; const row = e.target.closest && e.target.closest('.se-row'); if (!f || !row) return; const r = SE.rows[Number(row.dataset.i)]; if (f === 'name' || f === 'checks') r[f] = e.target.value; });
+  $('#mBody').addEventListener('change', e => { const f = e.target.dataset && e.target.dataset.sf; const row = e.target.closest && e.target.closest('.se-row'); if (!f || !row) return; const r = SE.rows[Number(row.dataset.i)];
+    if (f === 'par') r.par = e.target.value; else if (f === 'file' || f === 'measure') r[f] = e.target.checked; else if (f === 'pack') SE.rows.forEach(x => { x.pack = x === r; }); });
+  $('#mBody').addEventListener('click', async e => {
+    const b = e.target.closest('[data-se]');
+    if (b) { const row = b.closest('.se-row'); const i = row ? Number(row.dataset.i) : -1; const R = SE.rows;
+      if (b.dataset.se === 'up' && i > 0) [R[i - 1], R[i]] = [R[i], R[i - 1]];
+      else if (b.dataset.se === 'down' && i < R.length - 1) [R[i + 1], R[i]] = [R[i], R[i + 1]];
+      else if (b.dataset.se === 'add') { R.splice(i + 1, 0, { from: null, orig: '', name: '', par: '', file: false, measure: false, checks: '', pack: false }); renderStepEditor(); const el = $(`#mBody .se-row[data-i="${i + 1}"] .se-name`); if (el) el.focus(); return; }
+      else if (b.dataset.se === 'del') { const r = R[i]; if (r.from != null) SE.removed.push({ from: r.from, name: r.orig, row: r }); R.splice(i, 1); }
+      else if (b.dataset.se === 'undo') { const k = SE.removed.findIndex(x => String(x.from) === b.dataset.from); if (k >= 0) { const x = SE.removed.splice(k, 1)[0]; const at = SE.track === 'qa' ? R.length - 1 : R.length; R.splice(Math.min(x.from - 1, at), 0, x.row); } }
+      renderStepEditor(); return; }
+    if (e.target.id === 'seBack') { renderAdmin(SE.st); return; }
+    if (e.target.id !== 'seSave') return;
+    const v = seValidate(); if (v) { renderStepEditor(v, true); return; }
+    const R = SE.rows; const added = R.filter(r => r.from == null); const renamed = R.filter(r => r.from != null && r.orig !== r.name.trim());
+    const moved = R.some((r, i) => r.from != null && r.from !== i + 1) || added.length || SE.removed.length;
+    const lines = [`${SE.track === 'qa' ? '품질' : '제조'} 공정 ${R.length}단계로 저장합니다.`];
+    if (added.length) lines.push(`추가: ${added.map(r => r.name.trim()).join(', ')}`);
+    if (SE.removed.length) lines.push(`삭제: ${SE.removed.map(x => x.name).join(', ')} (기록은 백업 시트에만 남음)`);
+    if (renamed.length) lines.push(`이름 변경: ${renamed.map(r => `${r.orig} → ${r.name.trim()}`).join(', ')}`);
+    if (moved) lines.push('모든 프로젝트의 공정 번호가 새 순서로 바뀝니다.');
+    if (!(await confirmBox('공정 편집 저장', lines.join('\n')))) return;
+    const btn = $('#seSave'); btn.disabled = true; $('#seMsg').textContent = '저장 중… (프로젝트 공정 기록을 옮기는 중)'; $('#seMsg').className = 'hint adm-msg';
+    try {
+      const j = await adminPost({ action: 'adminSetSteps', track: SE.track, steps: R.map(r => ({ from: r.from, name: r.name.trim(), par: r.par, file: r.file, measure: r.measure, checks: r.checks, pack: r.pack })) });
+      const st = j.status; delete j.status; state.data = j; render(true);
+      toast(`${SE.track === 'qa' ? '품질' : '제조'} 공정이 저장되었습니다 (${R.length}단계)`);
+      renderAdmin(st);
+    } catch (err) { renderStepEditor(err.message, true); if (!SS.get(ADM_KEY)) setTimeout(openAdmin, 1200); }
+  });
   function renderAdmin(st) {
     st = st || {};
     const stTxt = (t) => t === 'mfg' ? (st.mfg ? '설정됨' : '미설정 · 품질 비밀번호 사용') : (st[t] ? '설정됨' : '미설정');
@@ -2028,7 +2099,12 @@
         <label class="f" style="margin-top:6px">새 비밀번호 확인<input type="password" class="in" id="admN2" autocomplete="new-password" maxlength="64"></label>
         <div class="hint adm-msg" id="admMsg">4~64자. 변경 즉시 모든 PC에 적용되며, 다른 PC는 다음 저장 때 새 비밀번호를 다시 묻습니다.</div>
         <div class="row-end"><button class="btn" id="admOut">관리자 로그아웃</button><button class="btn primary" id="admSet">변경</button></div>
-      </div>`;
+      </div>
+      ${DEV ? '' : `<div class="adm-sec"><h3>공정 편집</h3>
+        <div class="hint">공정 순서 변경·추가·삭제·이름·병렬 그룹을 바꿉니다. 저장하면 모든 프로젝트의 공정 기록이 새 순서로 옮겨지고, 바꾸기 전 시트는 백업됩니다.</div>
+        <div class="row-end"><button class="btn" data-sedit="mfg">제조 공정 편집 (${mfgDefs().length}단계)</button><button class="btn" data-sedit="qa">품질 공정 편집 (${((state.data && state.data.stepDefs) || []).length}단계)</button></div>
+      </div>`}`;
+    $$('#mBody [data-sedit]').forEach(b => b.addEventListener('click', () => openStepEditor(b.dataset.sedit, st)));
     const msg = (t, err) => { $('#admMsg').className = 'hint adm-msg' + (err ? ' err' : ''); $('#admMsg').textContent = t; };
     $('#admOut').addEventListener('click', () => { SS.del(ADM_KEY); toast('관리자 로그아웃'); closeModal(); });
     $('#admSet').addEventListener('click', async () => {
@@ -2122,7 +2198,8 @@
     const board = [{ id: 'B1', kind: 'agree', date: '2026-10-27', author: '곽승범', content: '본딩 파트 검사 기준: -28.0kPa 5초 이내 리크 0.3 이내', applyDate: '2026-11-01', createdAt: '2026-10-27 10:00' },
       { id: 'B2', kind: 'minutes', date: '2026-10-28', author: '곽승범', attendees: '곽승범, 김나현', content: '설계 개선 논의\n1) 대체품 검토', status: '검토', createdAt: '2026-10-28 13:00' }];
     const refs = [{ id: 'R1', title: 'FAT 체크리스트 양식', author: '곽승범', date: '2026-10-20', desc: '최신 양식', url: 'https://example.com', fileName: '', fileId: '', size: '', mime: '', createdAt: '2026-10-20 09:00' }];
-    const snap = () => JSON.parse(JSON.stringify({ ok: true, layout, notes, ncr, ncrSyncedAt: ncrAt, projects: db.filter(p => p.state !== 'removed'), users, mfgStepDefs: DEV ? [] : MSTEPS.map((n, i) => ({ no: i + 1, name: n, file: false, par: [7, 8].includes(i + 1) ? 'M' : undefined })), stepDefs: DEV ? STEPS.map((n, i) => ({ no: i + 1, name: n, file: FILE.includes(i + 1), par: [7, 8, 9, 10].includes(i + 1) ? 'A' : [3, 4, 5, 6].includes(i + 1) ? 'B' : undefined, checks: i === 6 ? ['QC시트', 'IO시트'] : undefined })) : STEPS.map((n, i) => ({ no: i + 1, name: n, file: FILE.includes(i + 1), measure: [4, 5, 6].includes(i + 1), par: [12, 13, 14, 15].includes(i + 1) ? 'A' : [4, 5, 6].includes(i + 1) ? 'B' : undefined, checks: i === 11 ? ['QC시트', 'IO시트'] : undefined })), statuses: ['대기', '진행', '조치중', '완료', '보류', '생략'], syncExcluded: excluded }));
+    let OVQ = null, OVM = null; // 관리자 공정 편집 (데모)
+    const snap = () => JSON.parse(JSON.stringify({ ok: true, layout, notes, ncr, ncrSyncedAt: ncrAt, projects: db.filter(p => p.state !== 'removed'), users, mfgStepDefs: DEV ? [] : OVM || MSTEPS.map((n, i) => ({ no: i + 1, name: n, file: false, par: [7, 8].includes(i + 1) ? 'M' : undefined })), stepDefs: OVQ ? OVQ : DEV ? STEPS.map((n, i) => ({ no: i + 1, name: n, file: FILE.includes(i + 1), par: [7, 8, 9, 10].includes(i + 1) ? 'A' : [3, 4, 5, 6].includes(i + 1) ? 'B' : undefined, checks: i === 6 ? ['QC시트', 'IO시트'] : undefined })) : STEPS.map((n, i) => ({ no: i + 1, name: n, file: FILE.includes(i + 1), measure: [4, 5, 6].includes(i + 1), par: [12, 13, 14, 15].includes(i + 1) ? 'A' : [4, 5, 6].includes(i + 1) ? 'B' : undefined, checks: i === 11 ? ['QC시트', 'IO시트'] : undefined, pack: i === 11 || undefined })), statuses: ['대기', '진행', '조치중', '완료', '보류', '생략'], syncExcluded: excluded }));
     const wait = (v) => new Promise(r => setTimeout(() => r(v), 600));
     const log = (b, action, p, s, detail) => history.push({ at: now(), by: b.user, action, actionLabel: ({ sync: '참조 동기화', unsync: '동기화 취소', exclude: '동기화 제외', include: '제외 해제' })[action] || action, projectId: p ? p.id : '', projectName: p ? p.projectName : '', slot: p ? (p.slot || '') : '', stepNo: s ? s.stepNo : '', stepName: s ? s.stepName : '', status: s ? s.status : '', startDate: s ? s.startDate : '', endDate: s ? s.endDate : '', owner: s ? s.owner : '', progress: s ? s.progress : '', issue: s ? s.issue : '', detail: detail || '' });
     const refRows = names.concat(['MISC-ITR12 #1', 'MISC-EMR3 #1', 'RD-SH-13-014 MPR#1', 'RD-SH-13-014 ITR#2']).map((n, i) => (DEV ? { no: i + 1, name: n, type: ['MPR', 'ITR', 'STR', 'EMR'][i % 4], cat: '개발', ship: i < 7 ? '' : '26-10-' + String(10 + i) } : { no: i + 1, name: n, type: 'IMMERSION TRACK', ship: i < 7 ? '' : i < 12 ? '26-12-31' : '26-10-' + String(10 + i) }));
@@ -2142,6 +2219,24 @@
       },
       post(b) {
         const fail = (msg) => wait({ ok: false, error: msg });
+        if (b.action === 'adminSetSteps') { // 서버 adminSetSteps_ 와 같은 규칙 (검증은 화면에서)
+          const mfg = b.track === 'mfg'; const items = b.steps.map((x, i) => ({ from: x.from, d: Object.assign({ no: i + 1, name: x.name, file: !!x.file }, x.par ? { par: x.par } : {}, !mfg && x.measure ? { measure: true } : {}, !mfg && x.checks && String(x.checks).trim() ? { checks: String(x.checks).split(',').map(c => c.trim()).filter(Boolean) } : {}, !mfg && x.pack ? { pack: true } : {}) }));
+          const map = {}; items.forEach(it => { if (it.from != null) map[it.from] = it.d.no; });
+          db.forEach(p => {
+            const src = mfg ? p.mfg : p.steps; if (!src || !src.length) return; const old = {}; src.forEach(r => { old[r.stepNo] = r; });
+            const rows = items.map(it => (it.from != null && old[it.from] ? Object.assign({}, old[it.from]) : null));
+            rows.forEach((r, i) => { if (!r) { const later = p.state === 'shipped' || rows.slice(i + 1).some(q => q && q.status !== '대기'); rows[i] = { status: later ? '완료' : '대기', startDate: '', endDate: '', owner: '', progress: '', issue: '' }; } });
+            rows.forEach((r, i) => { r.stepNo = i + 1; r.stepName = items[i].d.name; r.fileRequired = items[i].d.file; });
+            if (mfg) p.mfg = rows; else {
+              p.steps = rows;
+              const mm = {}; Object.keys(p.mfgMeas || {}).forEach(k => { if (map[k]) mm[map[k]] = p.mfgMeas[k]; }); p.mfgMeas = mm;
+              const fg = {}; Object.keys(p.fatGr || {}).forEach(k => { const [t, n, h] = k.split('|'); if (map[n]) fg[[t, map[n], h].join('|')] = p.fatGr[k]; }); p.fatGr = fg;
+            }
+          });
+          if (mfg) OVM = items.map(it => it.d); else OVQ = items.map(it => it.d);
+          log(b, 'steps', null, null, (mfg ? '제조' : '품질') + ' 공정 편집 ' + items.length + '단계');
+          return wait(snap());
+        }
         if (b.action === 'saveNote') { notes[b.id] = { content: b.content, style: b.style || '', updatedAt: now(), updatedBy: b.user }; log(b, '기타사항 수정', null, null, b.content); return wait(snap()); }
         if (b.action === 'createProject') {
           if (db.some(p => p.state === 'active' && p.projectName === b.projectName)) return fail('이미 등록된 진행중 프로젝트입니다.');

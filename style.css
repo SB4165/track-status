@@ -1167,3 +1167,23 @@ button.stat:hover .k .go { opacity: 1; color: var(--accent); }
   .sync-at { font-size: 9px; max-width: 62px; }
 }
 .rm-tbl { table-layout: fixed; min-width: 520px; } .rm-tbl thead tr:first-child th:first-child { width: 120px; }
+/* 관리자 공정 편집 */
+.se-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; } .se-head b { font-size: 15px; }
+.se-list { display: grid; gap: 6px; }
+.se-row { display: grid; grid-template-columns: 30px minmax(0, 1fr) auto; gap: 8px; align-items: start; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.se-row.new { border-color: color-mix(in srgb, #16a34a 45%, var(--line)); background: color-mix(in srgb, #16a34a 5%, var(--surface)); }
+.se-no { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 800; background: var(--text); color: var(--surface); margin-top: 3px; }
+.se-main { display: grid; gap: 6px; min-width: 0; }
+.se-name { width: 100%; font-weight: 700; padding: 6px 9px; }
+.se-opts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 12.5px; color: var(--text-2); }
+.se-opts label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.se-par { width: auto; padding: 3px 6px; height: auto; font-size: 12.5px; }
+.se-ck { flex: 1 1 200px; min-width: 160px; padding: 4px 8px; font-size: 12.5px; }
+.se-tag { font-size: 11.5px; color: var(--text-3); } .se-tag.nw { color: #16a34a; font-weight: 800; }
+.se-act { display: flex; gap: 3px; align-items: center; margin-top: 2px; }
+.se-act .ib { width: 28px; height: 28px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); cursor: pointer; font-size: 14px; color: var(--text-2); }
+.se-act .ib:disabled { opacity: .35; cursor: default; } .se-act .ib.del { color: var(--danger); }
+.se-rm { margin-top: 8px; font-size: 12.5px; color: var(--danger); display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; }
+.se-rm .ib { border: 0; background: none; cursor: pointer; color: var(--text-2); }
+@media (max-width: 640px) { .se-row { grid-template-columns: 26px minmax(0, 1fr); } .se-act { grid-column: 2; } }
+.se-opts select.in, .se-opts input.in { height: 30px; min-height: 0; }
