@@ -21,6 +21,7 @@
   const DEV = WS === 'dev'; // 개발: 품질 dashboard + 프로젝트 관리 only, 8 slots, 장비 위치 instead of 전용 타입
   const wsKey = (k) => (DEV ? k.replace(/^track\./, 'dev.') : k);
   const PACK_MIN_STEP = DEV ? 99 : 12;
+  const FINE = (() => { try { return matchMedia('(pointer: fine)').matches; } catch (_) { return true; } })(); // mouse/trackpad -> drag & drop on the board
 
   const $ = (s, el = document) => el.querySelector(s);
   const $$ = (s, el = document) => Array.from(el.querySelectorAll(s));
@@ -30,7 +31,7 @@
     data: null,
     names: (() => { try { return JSON.parse(LS.get(wsKey('track.names')) || 'null'); } catch (_) { return null; } })(),
     tab: (DEV ? ['projects', 'sync', 'ncr'] : ['projects', 'sync', 'ncr', 'fat', 'etc']).includes(LS.get(wsKey('track.tab'))) ? LS.get(wsKey('track.tab')) : 'board',
-    fatSub: LS.get('track.fatSub') === 'res' ? 'res' : 'fat', // FAT 테스트: FAT | Resolution 계산
+    fatSub: ['res', 'vib'].includes(LS.get('track.fatSub')) ? LS.get('track.fatSub') : 'fat', // FAT 테스트: FAT | 진동 | Resolution 계산
     etcSub: ['agree', 'minutes', 'refs', 'misc'].includes(LS.get('track.etcSub')) ? LS.get('track.etcSub') : 'agree',
     filter: 'active', q: '', group: '',
     openProjectId: null, openStep: null, openTrack: 'qa',
@@ -49,13 +50,12 @@
   }
   async function apiPost(body) {
     if (DEV) body.ws = 'dev';
-    const key = SS.get(keyName(body.scope));
-    if (key) body.key = key;
+    if (!body.key) { const key = SS.get(keyName(body.scope)); if (key) body.key = key; } // body.key given = one-time password (FAT 업로드)
     const j = DEMO ? await Demo.post(body) : await (await fetch(API, {
       method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body), redirect: 'follow',
     })).json();
     if (!j.ok) {
-      if (/비밀번호|권한 키/.test(j.error || '')) SS.del(keyName(body.scope));
+      if (/비밀번호|권한 키/.test(j.error || '') && !body._once) SS.del(keyName(body.scope));
       throw new Error(j.error || '저장 실패');
     }
     return j;
@@ -214,13 +214,15 @@
   // passwords per dashboard: 'mfg' = 제조 (step saves + placement from 제조), default = 통합·품질·프로젝트 관리·FAT 업로드
   const keyName = (scope) => (scope === 'mfg' ? 'track.key.mfg' : 'track.key');
   const needKey = (scope) => !!(state.data && (scope === 'mfg' ? (state.data.keyRequiredMfg ?? state.data.keyRequired) : state.data.keyRequired)) && !SS.get(keyName(scope));
-  function askKey(scope) {
+  // once = true: FAT 측정값 업로드용 — 매 건 입력, 저장하지 않고 입력값(문자열)을 돌려줌 (취소 시 false)
+  const keyRequired = (scope) => !!(state.data && (scope === 'mfg' ? (state.data.keyRequiredMfg ?? state.data.keyRequired) : state.data.keyRequired));
+  function askKey(scope, once) {
     return new Promise(resolve => {
       const ov = document.createElement('div');
       ov.className = 'overlay'; ov.style.zIndex = '90';
       ov.innerHTML = `<div class="sheet narrow" role="dialog" aria-modal="true"><div class="sheet-head"><div><div class="eyebrow">입력·수정·삭제 권한 · ${scope === 'mfg' ? '제조 대시보드' : '품질·프로젝트 관리'}</div><h2>비밀번호 입력</h2></div></div>
         <div class="sheet-body"><label class="f">비밀번호<input type="password" id="pwIn" autocomplete="current-password"></label>
-        <div class="hint" id="pwMsg" style="margin-top:6px">이 창(탭)을 닫기 전까지는 다시 묻지 않습니다.</div>
+        <div class="hint" id="pwMsg" style="margin-top:6px">${once ? '이번 업로드 1건에만 사용되며 저장되지 않습니다.' : '이 창(탭)을 닫기 전까지는 다시 묻지 않습니다.'}</div>
         <div class="row-end"><button class="btn" id="pwNo">취소</button><button class="btn primary" id="pwOk">확인</button></div></div></div>`;
       document.body.appendChild(ov);
       const inp = ov.querySelector('#pwIn'); const msg = ov.querySelector('#pwMsg'); const okB = ov.querySelector('#pwOk');
@@ -228,9 +230,9 @@
       const submit = async () => {
         const v = inp.value.trim(); if (!v) { inp.focus(); return; }
         okB.disabled = true; msg.textContent = '확인 중…'; msg.style.color = '';
-        SS.set(keyName(scope), v);
-        try { await apiPost({ action: 'checkKey', scope: scope || '' }); done(true); }
-        catch (e) { SS.del(keyName(scope)); msg.textContent = e.message; msg.style.color = 'var(--danger)'; okB.disabled = false; inp.select(); }
+        if (!once) SS.set(keyName(scope), v);
+        try { await apiPost(once ? { action: 'checkKey', scope: scope || '', key: v, _once: 1 } : { action: 'checkKey', scope: scope || '' }); done(once ? v : true); }
+        catch (e) { if (!once) SS.del(keyName(scope)); msg.textContent = e.message; msg.style.color = 'var(--danger)'; okB.disabled = false; inp.select(); }
       };
       okB.addEventListener('click', submit);
       ov.querySelector('#pwNo').addEventListener('click', () => { done(false); render(); });
@@ -255,7 +257,7 @@
 
   function mutate(body, okMsg, apply, after) {
     if (!body.scope && (body.track === 'mfg' || (body.action === 'saveNote' && /^mfg:/.test(body.id)) || (body.action === 'setSlot' && state.tab === 'board' && state.dash === 'mfg'))) body.scope = 'mfg';
-    if (needKey(body.scope)) { askKey(body.scope).then(ok => { if (ok) mutate(body, okMsg, apply, after); }); return false; }
+    if (!body.key && needKey(body.scope)) { askKey(body.scope).then(ok => { if (ok) mutate(body, okMsg, apply, after); }); return false; }
     const user = getUser();
     if (apply) {
       try { apply(state.data, user); } catch (e) { toast(e.message, true); render(); return false; }
@@ -264,7 +266,7 @@
     if (after) after();
     if (okMsg) toast(okMsg);
     state.pending++; syncLabel();
-    const sent = Object.assign({}, body, { user });
+    const sent = Object.assign({}, body, { user }); if (sent.key) sent._once = 1;
     const tmp = sent._tmp; delete sent._tmp;
     state.queue = state.queue.then(async () => {
       if (sent.projectId && state.idMap[sent.projectId]) sent.projectId = state.idMap[sent.projectId];
@@ -336,7 +338,7 @@
     if (!$('#overlay').hidden && $('#mTitle').textContent === '사용자 선택') openUsers();
     // FAT test project list: placed projects whose current step is 3~6 (FAT 셋업 ~ FAT 측정(AWC))
     // 품질: placed + current step 3~6 / 제조: placed (equipment or 배치예정존, not packing) with 제조 steps left
-    if (window.FatTab) window.FatTab.setProjects({
+    if (window.FatTab || window.VibTab) (l => { if (window.FatTab) window.FatTab.setProjects(l); if (window.VibTab) window.VibTab.setProjects(l); })({
       qa: Object.values(bySlot()).map(p => ({ p, i: projectInfo(p) })).filter(x => x.i.curNo >= 3 && x.i.curNo <= 6)
         .sort((a, b) => a.p.slot - b.p.slot).map(({ p, i }) => ({ name: p.projectName, label: `${slotName(p.slot)} · ${p.projectName} · ${i.cur.stepNo}. ${i.cur.stepName}` })),
       // 제조: 배치된 모든 프로젝트 (제조 완료 후 품질검수단·패킹 칸에 있어도 표시)
@@ -366,6 +368,8 @@
     $('#fatTabs').hidden = !fat; $$('#fatTabs [data-ftab]').forEach(b => b.classList.toggle('on', b.dataset.ftab === state.fatSub));
     $('#viewFat').hidden = !(fat && state.fatSub === 'fat');
     $('#viewRes').hidden = !(fat && state.fatSub === 'res');
+    $('#viewVib').hidden = !(fat && state.fatSub === 'vib');
+    if (fat && state.fatSub === 'vib' && window.VibTab) window.VibTab.show();
     if (fat && state.fatSub === 'fat' && window.FatTab) window.FatTab.show();
     if (fat && state.fatSub === 'res' && window.ResTab) window.ResTab.show();
     $('#etcTabs').hidden = !etc; $$('#etcTabs [data-etab]').forEach(b => b.classList.toggle('on', b.dataset.etab === state.etcSub));
@@ -454,6 +458,8 @@
     const r = SY.rows.find(x => x.name === name);
     return r && r.type ? ` <span class="ptype">${esc(r.type)}</span>` : '';
   };
+  // 좁은 배치도(모바일)용 짧은 이름: 'RD-SH-13-013 MPR#7' -> 'MPR#7', 'MISC-MPR6 #1' -> 'MPR6 #1'
+  const shortName = (n) => { const t = String(n || '').trim().split(/\s+/); if (t.length < 2) return t[0] || ''; const last = t[t.length - 1]; return /^#/.test(last) ? `${t[t.length - 2].split('-').pop()} ${last}` : last; };
   function cardHTML(slot, p) {
     const pack = isPack(slot), plan = isPlan(slot);
     const tag = `<span class="no ${pack ? 'pk' : plan ? 'pl-no' : ''}">${esc(slotTag(slot))}</span>`;
@@ -469,9 +475,9 @@
     const curHtml = i.cur
       ? gShow.map(s => `<div class="step ${i.curGroup.length > 1 ? 'g' : ''}"><b>${s.stepNo}. ${esc(s.stepName)}</b>${pill(s.status)}</div>`).join('') + (gMore > 0 ? `<div class="gmore" title="${esc(i.curGroup.map(s => `${s.stepNo}. ${s.stepName} (${s.status})`).join('\n'))}">병행 공정 ${gMore}개 더</div>` : '')
       : `<div class="step"><b>전 공정 완료</b>${pill('완료')}</div>`;
-    return `<button class="card ${pack ? 'pack' : ''} ${plan ? 'plan' : ''} ${i.hasIssue ? 'has-issue' : ''}" ${state.dash === 'qa' || state.dash === 'mfg' ? 'draggable="true"' : ''} data-pid="${esc(p.id)}" data-st="${esc(i.curStatus)}" title="${esc(p.projectName)}">
+    return `<button class="card ${pack ? 'pack' : ''} ${plan ? 'plan' : ''} ${i.hasIssue ? 'has-issue' : ''}" ${(state.dash === 'qa' || state.dash === 'mfg') && FINE ? 'draggable="true"' : ''} data-pid="${esc(p.id)}" data-st="${esc(i.curStatus)}" title="${esc(p.projectName)}">
       ${typesHTML(slot)}
-      <div class="card-top">${tag}<span class="pname">${esc(p.projectName)}${refTypeHTML(p.projectName)}</span></div>
+      <div class="card-top">${tag}<span class="pname">${esc(p.projectName)}${refTypeHTML(p.projectName)}</span><span class="msh">${esc(shortName(p.projectName))}</span><span class="mst">${i.cur ? esc(i.cur.stepNo + '. ' + i.cur.stepName) : '완료'}</span></div>
       <div class="cur"><div class="lbl">${pack || plan ? esc(slotName(slot)) + ' · ' : ''}현재 공정${i.curGroup.length > 1 ? '<span class="partag">병행</span>' : ''}</div>${curHtml}</div>
       <div class="segs">${segs}</div>
       <div class="pct">${i.done}/${i.total} 완료 · ${i.pct}%</div>
@@ -496,7 +502,7 @@
     const st = !pack && m.cur && !notStarted(m.cur) && (m.fixing.length || !q.cur || notStarted(q.cur)) ? m.curStatus : q.curStatus;
     return `<button class="card all ${pack ? 'pack' : ''} ${plan ? 'plan' : ''} ${(!pack && m.hasIssue) || q.hasIssue ? 'has-issue' : ''}" data-pid="${esc(p.id)}" data-st="${esc(st)}" title="${esc(p.projectName)}">
       ${typesHTML(slot)}
-      <div class="card-top"><span class="no ${pack ? 'pk' : plan ? 'pl-no' : ''}">${esc(slotTag(slot))}</span><span class="pname">${esc(p.projectName)}</span></div>
+      <div class="card-top"><span class="no ${pack ? 'pk' : plan ? 'pl-no' : ''}">${esc(slotTag(slot))}</span><span class="pname">${esc(p.projectName)}</span><span class="msh">${esc(shortName(p.projectName))}</span></div>
       ${liveTrack(p) === 'mfg' ? trk('제조', m, 'mf') : trk('품질', q, 'qa')}
       <div class="sum"><div class="row" title="${esc(stripMd(lv.progTip))}"><span class="t">진행</span><span class="v">${lv.prog ? mdView(lineBreaks(lv.prog)) : '<span class="muted">없음</span>'}</span></div><div class="row ${iss ? 'issue' : ''}" title="${esc(tip)}"><span class="t">이슈</span><span class="v">${iss ? mdView(lineBreaks(iss)) : '<span class="muted">없음</span>'}</span></div></div>
     </button>`;
@@ -582,10 +588,17 @@
 
     const notes = d.layout.filter(l => l.type === 'note');
     const specs = d.layout.filter(l => l.type === 'spec');
-    $('#slotList').innerHTML = (notes.length ? '<div class="sec-t" style="grid-column:1/-1">기타사항</div>' + notes.map(noteHTML).join('') : '')
-      + specs.map(s => `<div style="grid-column:1/-1">${specHTML(s)}</div>`).join('')
-      + '<div class="sec-t" style="grid-column:1/-1">배치 번호순</div>'
-      + slotItems().filter(onBoard).map(l => card(Number(l.slot))).join('');
+    $('#slotList').innerHTML = '<div class="sec-t" style="grid-column:1/-1">배치 번호순</div>'
+      + slotItems().filter(onBoard).map(l => card(Number(l.slot))).join('')
+      + (notes.length ? '<div class="sec-t" style="grid-column:1/-1">기타사항</div>' + notes.map(noteHTML).join('') : '')
+      + specs.map(s => `<div style="grid-column:1/-1">${specHTML(s)}</div>`).join('');
+    // 모바일: 배치 현황 요약 (장비 칸 · 프로젝트 · 현재 공정) — 배치도 위에 표시
+    const mrow = (l) => { const n = Number(l.slot); const p = map[n]; if (!p) return '';
+      const tr = mode === 'all' ? liveTrack(p) : mode; const i = projectInfo(tr === 'mfg' && !isPack(n) ? vpM(p) : p);
+      const cur = i.cur ? i.curGroup.slice(0, 2).map(c => `<span class="ms-s"><b>${c.stepNo}. ${esc(c.stepName)}</b>${pill(c.status)}</span>`).join('') : `<span class="ms-s"><b>전 공정 완료</b>${pill('완료')}</span>`;
+      return `<button type="button" class="ms-r ${i.hasIssue ? 'iss' : ''}" data-pid="${esc(p.id)}"><span class="no ${isPack(n) ? 'pk' : isPlan(n) ? 'pl-no' : ''}">${esc(slotTag(n))}</span><span class="ms-m"><span class="ms-n">${esc(p.projectName)}${mode === 'all' ? `<em class="ms-t ${tr}">${tr === 'mfg' ? '제조' : '품질'}</em>` : ''}</span>${cur}</span><span class="ms-p">${i.pct}%</span></button>`; };
+    const rows = slotItems().filter(onBoard).map(mrow).join('');
+    $('#mSum').innerHTML = `<div class="ms-h">배치 현황 <span>${placed.length}건 · 칸 번호순</span></div>${rows || '<div class="ms-e">배치된 프로젝트가 없습니다</div>'}`;
   }
 
   // robot specification table (layout type 'spec')
@@ -897,8 +910,17 @@
   const isMeasure = isMeasureQ;
   // 제조 FAT 측정값 are kept apart from 품질 (p.mfgMeas[no] = {x1, x2})
   const measSrc = (p, no, mfg) => (mfg ? ((p.mfgMeas || {})[no] || {}) : ((p.steps || []).find(x => Number(x.stepNo) === Number(no)) || {}));
-  // p/mfg given -> '그래프 확인' button right of each value (enabled when a FAT graph PNG was uploaded for that track/step/hand)
-  const measInputs = (no, s, p, mfg) => ['x1', 'x2'].map(k => {
+  // 진동 (FAT 측정(진동)): X1/X2 each hold LONG/SHORT max (MIN-MAX) + source file label; x1/x2 = larger of the two
+  const isVib = (no) => measDefs().some(d => d.no === Number(no) && /진동/.test(d.name));
+  const vibOf = (s) => { let o = null; try { o = s && s.vib ? (typeof s.vib === 'string' ? JSON.parse(s.vib) : s.vib) : null; } catch (_) { o = null; }
+    const g = (h, k) => ({ v: String((o && o[h] && o[h][k] && o[h][k].v) || ''), f: String((o && o[h] && o[h][k] && o[h][k].f) || '') });
+    return { x1: { L: g('x1', 'L'), S: g('x1', 'S') }, x2: { L: g('x2', 'L'), S: g('x2', 'S') } }; };
+  const vibMax = (a, b) => { const xs = [a, b].map(x => String(x || '').trim()).filter(x => x !== '' && isFinite(Number(x))); return xs.length ? xs.reduce((m, x) => (Number(x) > Number(m) ? x : m)) : [a, b].map(x => String(x || '').trim()).find(Boolean) || ''; };
+  const vibFile = (f) => { const m = String(f || '').match(/(LONG|SHORT)?[_\s-]*(\d+)\s*$/i); return m ? m[2] : String(f || ''); };
+  const vibText = (s, k) => { const h = vibOf(s)[k]; const t = ['L', 'S'].filter(x => h[x].v).map(x => `${x === 'L' ? 'LONG' : 'SHORT'} ${h[x].v}${h[x].f ? ` (${vibFile(h[x].f)}번)` : ''}`); return t.length ? t.join(' · ') : String(s[k] || ''); };
+  // p/mfg given -> '그래프 확인' button right of each value (enabled when a FAT graph PNG was uploaded for that track/step/hand); 진동은 그래프 없음
+  const measInputs = (no, s, p, mfg) => isVib(no) ? ['x1', 'x2'].map(k => { const h = vibOf(s)[k]; const legacy = !h.L.v && !h.S.v && String(s[k] || '').trim();
+    return `<span class="mxw vib"><span class="vh">${k.toUpperCase()}</span><span class="vcol">${['L', 'S'].map(x => `<label class="mx"><span>${x === 'L' ? 'LONG' : 'SHORT'}</span><input type="text" inputmode="decimal" data-mx="${no}" data-k="${k}${x}" value="${esc(h[x].v)}" placeholder="${legacy ? esc(legacy) : '값'}" title="${h[x].f ? esc(`파일 ${h[x].f}`) : ''}">${h[x].f ? `<em class="vf" title="${esc(h[x].f)}">${esc(vibFile(h[x].f))}번</em>` : ''}</label>`).join('')}</span></span>`; }).join('') : ['x1', 'x2'].map(k => {
     const tr = mfg ? 'mfg' : 'qa'; const at = p && (p.fatGr || {})[`${tr}|${no}|${k.toUpperCase()}`];
     return `<span class="mxw"><label class="mx"><span>${k.toUpperCase()}</span><input type="text" inputmode="decimal" data-mx="${no}" data-k="${k}" value="${esc(s[k] || '')}" placeholder="값"></label>${p ? `<button type="button" class="btn ghost gbtn" data-graph="${tr}|${no}|${k.toUpperCase()}" ${at ? '' : 'disabled'} title="${at ? `업로드된 FAT 그래프 보기 (${esc(at)})` : 'FAT 테스트 탭에서 측정값을 업로드하면 그래프가 저장됩니다'}">그래프 확인</button>` : ''}</span>`;
   }).join('');
@@ -906,15 +928,25 @@
   function measChanges(p, onlyNo, mfg) {
     return measDefs().filter(d => !onlyNo || d.no === onlyNo).map(d => {
       const s = measSrc(p, d.no, mfg);
+      if (isVib(d.no)) { // LONG/SHORT inputs; file label kept only while the value is unchanged
+        const ov = vibOf(s); const nv = { x1: {}, x2: {} }; let ch = false;
+        ['x1', 'x2'].forEach(h => ['L', 'S'].forEach(x => { const el = $(`#mBody [data-mx="${d.no}"][data-k="${h}${x}"]`); const v = el ? el.value.trim() : ov[h][x].v; if (v !== ov[h][x].v) ch = true; nv[h][x] = { v, f: v === ov[h][x].v ? ov[h][x].f : '' }; }));
+        if (!ch) return null;
+        const xv = h => vibMax(nv[h].L.v, nv[h].S.v) || (ov[h].L.v || ov[h].S.v ? '' : String(s[h] || ''));
+        return { stepNo: d.no, x1: xv('x1'), x2: xv('x2'), vib: nv, old: null };
+      }
       const get = k => { const el = $(`#mBody [data-mx="${d.no}"][data-k="${k}"]`); return el ? el.value.trim() : String(s[k] || ''); };
       return { stepNo: d.no, x1: get('x1'), x2: get('x2'), old: [String(s.x1 || ''), String(s.x2 || '')] };
-    }).filter(m => m.x1 !== m.old[0] || m.x2 !== m.old[1]).map(m => ({ stepNo: m.stepNo, x1: m.x1, x2: m.x2 }));
+    }).filter(m => m && (m.vib || m.x1 !== m.old[0] || m.x2 !== m.old[1])).map(m => (m.vib ? { stepNo: m.stepNo, x1: m.x1, x2: m.x2, vib: m.vib } : { stepNo: m.stepNo, x1: m.x1, x2: m.x2 }));
   }
-  function saveMeas(pid, items, msg, mfg) {
-    return mutate({ action: 'saveMeasure', projectId: pid, items, track: mfg ? 'mfg' : 'qa' }, msg, (d, user) => {
+  // key = one-time password (FAT 업로드) — not stored
+  function saveMeas(pid, items, msg, mfg, key) {
+    const body = { action: 'saveMeasure', projectId: pid, items, track: mfg ? 'mfg' : 'qa' }; if (key) body.key = key;
+    return mutate(body, msg, (d, user) => {
       const p = byId(d, pid); if (!p) return;
-      if (mfg) { p.mfgMeas = p.mfgMeas || {}; items.forEach(it => { p.mfgMeas[it.stepNo] = { x1: it.x1, x2: it.x2 }; }); }
-      else items.forEach(it => { const s = p.steps.find(x => Number(x.stepNo) === it.stepNo); if (s) Object.assign(s, { x1: it.x1, x2: it.x2 }); });
+      const loc = (it, old) => { const o = { x1: it.x1, x2: it.x2 }; o.vib = it.vib ? JSON.stringify(it.vib) : ((old && old.vib) || ''); return o; };
+      if (mfg) { p.mfgMeas = p.mfgMeas || {}; items.forEach(it => { p.mfgMeas[it.stepNo] = loc(it, p.mfgMeas[it.stepNo]); }); }
+      else items.forEach(it => { const s = p.steps.find(x => Number(x.stepNo) === it.stepNo); if (s) Object.assign(s, loc(it, s)); });
       p.updatedAt = nowStr();
     });
   }
@@ -1079,6 +1111,16 @@
     body.scrollTop = scroll;
   }
   // 통합 project window: 제조 + 품질 steps, read-only
+  // 통합 창 맨 위: FAT 측정값 (제조 · 품질, 조회 전용). 진동 = LONG/SHORT 최대값 + 파일 번호, 그래프 없음
+  function roMeasHTML(p) {
+    const defs = measDefs(); if (!defs.length) return '';
+    const cell = (no, mfg, k) => { const s = measSrc(p, no, mfg); const t = isVib(no) ? vibText(s, k) : String(s[k] || '');
+      const tr = mfg ? 'mfg' : 'qa'; const at = !isVib(no) && (p.fatGr || {})[`${tr}|${no}|${k.toUpperCase()}`];
+      return `<td>${t ? esc(t) : '<span class="muted">-</span>'}${at ? ` <button type="button" class="btn ghost gbtn" data-graph="${tr}|${no}|${k.toUpperCase()}" title="업로드된 FAT 그래프 보기 (${esc(at)})">그래프</button>` : ''}</td>`; };
+    return `<div class="measbox ro-meas"><div class="mh"><b>FAT 측정값</b><span class="hint">조회 전용 — 수정은 제조·품질 창에서</span></div>
+      <div class="rm-wrap"><table class="rm-tbl"><thead><tr><th rowspan="2">항목</th><th colspan="2">제조</th><th colspan="2">품질</th></tr><tr><th>X1</th><th>X2</th><th>X1</th><th>X2</th></tr></thead>
+      <tbody>${defs.map(d => `<tr><th>${d.no}. ${esc(String(d.name).replace(/^FAT 측정/, '').replace(/^\((.*)\)$/, '$1') || d.name)}</th>${cell(d.no, true, 'x1')}${cell(d.no, true, 'x2')}${cell(d.no, false, 'x1')}${cell(d.no, false, 'x2')}</tr>`).join('')}</tbody></table></div></div>`;
+  }
   function renderAllProject(p, keepScroll) {
     const body = $('#mBody');
     const scroll = keepScroll ? body.scrollTop : 0;
@@ -1093,7 +1135,7 @@
       ${String(full).trim() ? `<div class="ro-iss"><span class="t">이슈 요약${i.manualIssue ? '' : ' <em>(미완료 공정 이슈)</em>'}</span><div class="v">${md2html(lineBreaks(full))}</div></div>` : ''}
       <ol class="ro-steps">${(steps || []).map(s => { const cur = i.curGroup.some(x => Number(x.stepNo) === Number(s.stepNo)); const iss = String(s.issue || '').trim(); const pr = String(s.progress || '').trim(); const dn = fin(s);
         return `<li class="${cur ? 'cur' : ''}"><span class="st-n">${s.stepNo}</span><span class="nm">${esc(s.stepName)}${iss ? `<small class="issue${dn ? ' done' : ''}">이슈: ${md2html(iss)}</small>` : ''}${pr && (!iss || !dn) ? `<small>${md2html(pr)}</small>` : ''}</span>${pill(s.status)}</li>`; }).join('')}</ol></div>`; };
-    body.innerHTML = `<div class="ro-grid">${(p.mfg || []).length ? col('제조', 'mfg', p.mfg, m) : ''}${col('품질', 'qa', p.steps, q)}</div>${ncrBoxHTML(p)}`;
+    body.innerHTML = `${roMeasHTML(p)}<div class="ro-grid">${(p.mfg || []).length ? col('제조', 'mfg', p.mfg, m) : ''}${col('품질', 'qa', p.steps, q)}</div>${ncrBoxHTML(p)}`;
     if (!keepScroll) openModal(false);
     $('#mSave').hidden = true;
     body.scrollTop = scroll;
@@ -1938,6 +1980,15 @@
     return j;
   }
   $('#adminBtn').addEventListener('click', openAdmin);
+  // 로그아웃(초기화): 이 브라우저의 작성자 선택 + 품질·제조·관리자 비밀번호(세션) 삭제 → 다음 작업 때 다시 입력
+  $('#logoutBtn').addEventListener('click', async () => {
+    if (!(await confirmBox('로그아웃', '이 브라우저에 저장된 작성자 선택과 입력한 비밀번호(품질·제조·관리자)를 모두 지웁니다.\n다음에 저장·업로드할 때 다시 입력해야 합니다.'))) return;
+    ['track.key', 'track.key.mfg', ADM_KEY].forEach(k => SS.del(k));
+    try { localStorage.removeItem('track.user'); } catch (_) { /* ignore */ }
+    if (!$('#overlay').hidden) closeModal();
+    renderUser(); toast('로그아웃되었습니다 — 작성자와 비밀번호를 다시 입력해 주세요');
+  });
+  $('#mSum').addEventListener('click', e => { const r = e.target.closest('[data-pid]'); if (r) { state.openStep = null; openProj(findProject(r.dataset.pid)); } });
   function openAdmin() {
     state.openProjectId = null;
     $('#mTitle').textContent = '관리자 메뉴';
@@ -2144,9 +2195,9 @@
           log(b, '공정 저장', p, s);
         }
         if (b.action === 'saveFatGraph' && p) { (window.__demoGraphs = window.__demoGraphs || {})[[p.id, b.track, b.stepNo, b.hand].join('|')] = b.data; p.fatGr = p.fatGr || {}; p.fatGr[`${b.track}|${b.stepNo}|${b.hand}`] = now(); log(b, 'measure', p, null, '그래프 업로드'); return wait(snap()); }
-        if (b.action === 'saveMeasure' && p && b.track === 'mfg') { p.mfgMeas = p.mfgMeas || {}; (b.items || []).forEach(it => { p.mfgMeas[Number(it.stepNo)] = { x1: it.x1, x2: it.x2 }; }); log(b, '측정값 저장', p); return wait(snap()); }
+        if (b.action === 'saveMeasure' && p && b.track === 'mfg') { p.mfgMeas = p.mfgMeas || {}; (b.items || []).forEach(it => { p.mfgMeas[Number(it.stepNo)] = { x1: it.x1, x2: it.x2, vib: it.vib ? JSON.stringify(it.vib) : ((p.mfgMeas[Number(it.stepNo)] || {}).vib || '') }; }); log(b, '측정값 저장', p); return wait(snap()); }
         if (b.action === 'saveSummary' && p && b.track === 'mfg') { p.mfgSumProg = b.summaryProgress; p.mfgSumIssue = b.summaryIssue; log(b, '요약 저장', p); return wait(snap()); }
-        if (b.action === 'saveMeasure' && p) { (b.items || []).forEach(it => { const s = p.steps.find(x => x.stepNo === Number(it.stepNo)); if (s) { s.x1 = it.x1; s.x2 = it.x2; } }); log(b, 'measure', p, null, JSON.stringify(b.items)); }
+        if (b.action === 'saveMeasure' && p) { (b.items || []).forEach(it => { const s = p.steps.find(x => x.stepNo === Number(it.stepNo)); if (s) { s.x1 = it.x1; s.x2 = it.x2; if (it.vib) s.vib = JSON.stringify(it.vib); } }); log(b, 'measure', p, null, JSON.stringify(b.items)); }
         if (b.action === 'saveSummary' && p) { p.summaryProgress = b.summaryProgress; p.summaryIssue = b.summaryIssue; log(b, '요약 저장', p); }
         if (b.action === 'release' && p) { p.state = b.state; p.slot = null; log(b, b.state === 'shipped' ? '출하 완료' : '삭제', p); }
         if (b.action === 'restore' && p) { p.state = 'active'; log(b, '복원', p); }
@@ -2155,6 +2206,28 @@
       },
     };
   })();
+
+  // FAT 측정값 업로드는 건마다 비밀번호 입력 (세션에 저장하지 않음). 비밀번호 미설정 서버면 '' (묻지 않음), 취소 = false
+  const uploadKey = async (mfg) => { const sc = mfg ? 'mfg' : ''; if (!keyRequired(sc)) return ''; const v = await askKey(sc, true); return v || false; };
+  // FAT 테스트 > 진동: 파일별 MIN-MAX 중 LONG/SHORT 최대값 -> 진동 공정 X1/X2 (다른 핸드 값 유지)
+  if (window.VibTab) window.VibTab.upload = async (u) => {
+    const mfg = u.track === 'mfg';
+    const p = activeProjects().find(x => x.projectName === u.proj);
+    if (!p) { toast(`'${u.proj}'은(는) 등록된 진행중 프로젝트가 아닙니다`, true); return false; }
+    const def = measDefs().find(d => /진동/.test(d.name));
+    if (!def) { toast('진동 측정 공정을 찾을 수 없습니다', true); return false; }
+    const s = measSrc(p, def.no, mfg); const ov = vibOf(s); const k = u.hand === 'X2' ? 'x2' : 'x1';
+    const nv = JSON.parse(JSON.stringify(ov));
+    ['L', 'S'].forEach(x => { if (u[x] && u[x].v !== '') nv[k][x] = { v: u[x].v, f: u[x].f }; });
+    const line = (h) => ['L', 'S'].filter(x => h[x].v).map(x => `${x === 'L' ? 'LONG' : 'SHORT'} ${h[x].v}${h[x].f ? ` (${h[x].f})` : ''}`).join(' · ') || '-';
+    const old = line(ov[k]);
+    const ok = await confirmBox('진동 측정값 업로드', `${p.projectName}\n[${mfg ? '제조' : '품질'}] ${def.no}. ${def.name} · ${u.hand}\n${line(nv[k])}${old !== '-' ? `\n(기존 ${old} → 덮어쓰기)` : ''}`);
+    if (!ok) return false;
+    const key = await uploadKey(mfg); if (key === false) return false;
+    const xv = h => vibMax(nv[h].L.v, nv[h].S.v) || (ov[h].L.v || ov[h].S.v ? '' : String(s[h] || ''));
+    saveMeas(p.id, [{ stepNo: def.no, x1: xv('x1'), x2: xv('x2'), vib: nv }], `진동 측정값 업로드 완료 · ${mfg ? '제조' : '품질'} · ${p.projectName} ${u.hand}`, mfg, key);
+    return true;
+  };
 
   // FAT 탭 '측정값 업로드': P-P Diameter -> 반복정밀도(5번)/AWC(6번) 공정의 X1/X2 (other hand's value kept)
   // u.track 'mfg' = 제조 측정값 (제조 비밀번호), otherwise 품질 측정값 (품질 비밀번호)
@@ -2170,15 +2243,14 @@
     const what = mfg ? `[제조] ${String(def.name).replace(/^FAT 측정/, '').replace(/^\((.*)\)$/, '$1')}` : `[품질] ${def.no}. ${def.name}`;
     const ok = await confirmBox('측정값 업로드', `${p.projectName}\n${what} · ${u.hand} = ${u.value}${old ? `\n(기존 값 ${old} → 덮어쓰기)` : ''}`);
     if (!ok) return;
-    const sc = mfg ? 'mfg' : '';
-    if (needKey(sc) && !(await askKey(sc))) return;
+    const key = await uploadKey(mfg); if (key === false) return;
     const item = { stepNo: def.no, x1: k === 'x1' ? u.value : String(s.x1 || ''), x2: k === 'x2' ? u.value : String(s.x2 || '') };
-    saveMeas(p.id, [item], `측정값 업로드 완료 · ${mfg ? '제조' : '품질'} · ${p.projectName} ${u.hand} ${u.value}`, mfg);
+    saveMeas(p.id, [item], `측정값 업로드 완료 · ${mfg ? '제조' : '품질'} · ${p.projectName} ${u.hand} ${u.value}`, mfg, key);
     // 같은 구분·공정·핸드의 그래프 PNG도 함께 저장 (프로젝트 창 '그래프 확인'에서 조회)
     let png = ''; try { png = typeof u.png === 'function' ? u.png() : ''; } catch (_) { png = ''; }
     if (png) {
       const tr = mfg ? 'mfg' : 'qa';
-      mutate({ action: 'saveFatGraph', projectId: p.id, track: tr, stepNo: def.no, hand: u.hand, fileName: u.fileName || '', data: png.replace(/^data:image\/png;base64,/, '') }, null, (d) => {
+      mutate({ action: 'saveFatGraph', key: key || undefined, projectId: p.id, track: tr, stepNo: def.no, hand: u.hand, fileName: u.fileName || '', data: png.replace(/^data:image\/png;base64,/, '') }, null, (d) => {
         const x = byId(d, p.id); if (!x) return; x.fatGr = x.fatGr || {}; x.fatGr[`${tr}|${def.no}|${u.hand}`] = nowStr();
       });
     }

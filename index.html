@@ -6,7 +6,7 @@
   <title>트랙(Track)</title>
   <meta name="theme-color" content="#f4f5f7">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
-  <link rel="stylesheet" href="style.css?v=71">
+  <link rel="stylesheet" href="style.css?v=73">
   <style>
     /* process list: never taller than the visible window, so no step is cut off in short windows or inside the portal iframe */
     .proc-side { max-height: max(240px, calc(100vh - 126px)) !important; scrollbar-width: thin; }
@@ -34,6 +34,10 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7"/></svg>
           <span id="userName" class="hide-sm">이름 설정</span>
         </button>
+        <button class="btn ghost" id="logoutBtn" title="로그아웃 (초기화) — 이 브라우저의 작성자 선택과 입력한 비밀번호를 모두 지웁니다">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="M10 17l-5-5 5-5"/><path d="M5 12h11"/></svg>
+          <span class="hide-sm">로그아웃</span>
+        </button>
         <div class="act-col">
           <button class="btn" id="refreshBtn" title="새로고침">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.7"/><path d="M20 4v5h-5"/></svg>
@@ -53,13 +57,14 @@
       <button class="tab" role="tab" data-tab="ncr">부적합 처리현황 <span class="badge" id="ncrCnt" title="미처리 건수"></span></button>
     </nav>
 
-    <nav class="dashtabs subnav" id="fatTabs" role="tablist" aria-label="FAT 테스트 구분" hidden><button type="button" class="dtab" data-ftab="fat">FAT</button><button type="button" class="dtab" data-ftab="res">Resolution 계산</button></nav>
+    <nav class="dashtabs subnav" id="fatTabs" role="tablist" aria-label="FAT 테스트 구분" hidden><button type="button" class="dtab" data-ftab="fat">FAT</button><button type="button" class="dtab" data-ftab="vib">진동</button><button type="button" class="dtab" data-ftab="res">Resolution 계산</button></nav>
     <nav class="dashtabs subnav" id="etcTabs" role="tablist" aria-label="기타 구분" hidden><button type="button" class="dtab" data-etab="agree">협의사항</button><button type="button" class="dtab" data-etab="minutes">회의록</button><button type="button" class="dtab" data-etab="refs">참고자료</button><button type="button" class="dtab" data-etab="misc">기타</button></nav>
 
     <!-- Board view -->
     <section id="viewBoard" class="view">
       <nav class="dashtabs" id="dashTabs" role="tablist" aria-label="대시보드 구분"></nav>
       <div class="stats" id="stats"></div>
+      <div class="m-sum" id="mSum"></div>
       <div class="legend" id="legend"></div>
       <div class="plan-wrap"><div class="plan" id="plan" aria-label="공장 배치도"></div></div>
       <div class="slot-list" id="slotList"></div>
@@ -131,6 +136,7 @@
     <!-- FAT test view (built by fat.js; log stays in the browser) -->
     <section id="viewFat" class="view" hidden></section>
     <section id="viewRes" class="view" hidden></section>
+    <section id="viewVib" class="view" hidden></section>
     <section id="viewEtc" class="view" hidden></section>
 
     <!-- Nonconformance view -->
@@ -179,6 +185,7 @@
   <script src="config.js?v=59"></script>
   <script src="fat.js?v=67"></script>
   <script src="res.js?v=61"></script>
-  <script src="app.js?v=70"></script>
+  <script src="vib.js?v=1"></script>
+  <script src="app.js?v=71"></script>
 </body>
 </html>

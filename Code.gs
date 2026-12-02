@@ -154,7 +154,7 @@ const SHEETS = {
   Projects: ['id', 'slot', 'projectName', 'state', 'summaryProgress', 'summaryIssue', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'],
   Steps:    ['projectId', 'stepNo', 'stepName', 'status', 'startDate', 'endDate', 'owner', 'progress', 'issue', 'fileRequired', 'fileCount', 'fileCheckedAt', 'updatedAt', 'updatedBy'],
   Notes:    ['id', 'content', 'updatedAt', 'updatedBy', 'style'],
-  Measures: ['projectId', 'stepNo', 'x1', 'x2', 'updatedAt', 'updatedBy'],
+  Measures: ['projectId', 'stepNo', 'x1', 'x2', 'updatedAt', 'updatedBy', 'detail'], // detail = 진동 LONG/SHORT JSON
   Checks:   ['projectId', 'stepNo', 'checks', 'updatedAt', 'updatedBy'],
   MfgSteps: ['projectId', 'stepNo', 'stepName', 'status', 'startDate', 'endDate', 'owner', 'progress', 'issue', 'fileRequired', 'fileCount', 'fileCheckedAt', 'updatedAt', 'updatedBy'],
   History:  ['at', 'by', 'action', 'projectId', 'projectName', 'slot', 'stepNo', 'stepName', 'status', 'startDate', 'endDate', 'owner', 'progress', 'issue', 'detail'],
@@ -175,6 +175,7 @@ function setup() {
     let sh = ss.getSheetByName(name);
     const head = SHEETS[name];
     if (name === 'Notes' && sh && sh.getLastRow() > 0 && String(sh.getRange(1, 5).getValue()) === '') sh.getRange(1, 5).setValue('style');
+    if (name === 'Measures' && sh && sh.getLastRow() > 0 && String(sh.getRange(1, 7).getValue()) === '') sh.getRange(1, 7).setValue('detail');
     if (sh && sh.getLastRow() > 0) {
       const cur = sh.getRange(1, 1, 1, Math.max(sh.getLastColumn(), 1)).getValues()[0].map(String);
       if (cur.slice(0, head.length).join('|') !== head.join('|')) {
@@ -431,7 +432,7 @@ function bootstrap_() {
   readTable_('Steps').forEach(s => {
     const m = meas[s.projectId + '|' + Number(s.stepNo)];
     const ck = chk[s.projectId + '|' + Number(s.stepNo)]; if (ck !== undefined) s.checks = ck;
-    if (m) { s.x1 = String(m.x1 === undefined ? '' : m.x1); s.x2 = String(m.x2 === undefined ? '' : m.x2); }
+    if (m) { s.x1 = String(m.x1 === undefined ? '' : m.x1); s.x2 = String(m.x2 === undefined ? '' : m.x2); s.vib = String(m.detail || ''); }
     (byProj[s.projectId] = byProj[s.projectId] || []).push(s);
   });
   const mfgBy = {};
@@ -439,7 +440,7 @@ function bootstrap_() {
   // 제조 요약 / 제조 FAT 측정값 (separate from 품질; sheets created on first save)
   const mSum = {}, mMeas = {};
   if (getDb_().getSheetByName('MfgSummary')) readTable_('MfgSummary').forEach(r => { mSum[String(r.projectId)] = r; });
-  if (getDb_().getSheetByName('MfgMeasures')) readTable_('MfgMeasures').forEach(r => { const o = (mMeas[String(r.projectId)] = mMeas[String(r.projectId)] || {}); o[Number(r.stepNo)] = { x1: String(r.x1 === undefined ? '' : r.x1), x2: String(r.x2 === undefined ? '' : r.x2) }; });
+  if (getDb_().getSheetByName('MfgMeasures')) readTable_('MfgMeasures').forEach(r => { const o = (mMeas[String(r.projectId)] = mMeas[String(r.projectId)] || {}); o[Number(r.stepNo)] = { x1: String(r.x1 === undefined ? '' : r.x1), x2: String(r.x2 === undefined ? '' : r.x2), vib: String(r.detail || '') }; });
   const fatGr = {}; // FAT 그래프 PNG 존재 여부: p.fatGr['qa|5|X1'] = updatedAt
   if (getDb_().getSheetByName('FatGraphs')) readTable_('FatGraphs').forEach(r => { const o = (fatGr[String(r.projectId)] = fatGr[String(r.projectId)] || {}); o[r.track + '|' + Number(r.stepNo) + '|' + r.hand] = String(r.updatedAt || ''); });
   projects.forEach(p => {
@@ -652,6 +653,8 @@ function saveMeasure_(b) {
     sh.getRange(1, 1, 1, SHEETS.Measures.length).setValues([SHEETS.Measures]).setFontWeight('bold');
     sh.setFrozenRows(1);
   }
+  const hw = SHEETS.Measures.length; // older sheets: add the 'detail' header once
+  if (String(sh.getRange(1, hw).getValue()) !== SHEETS.Measures[hw - 1]) sh.getRange(1, hw).setValue(SHEETS.Measures[hw - 1]).setFontWeight('bold');
   const t = now_();
   const prow = projectRow_(b.projectId);
   const proj = rowObj_('Projects', prow);
@@ -659,14 +662,28 @@ function saveMeasure_(b) {
   items.forEach(it => {
     const no = Number(it.stepNo); const def = STEPS[no - 1];
     if (!def || !def.measure) return;
-    const vals = [String(b.projectId), String(no), String(it.x1 == null ? '' : it.x1).trim(), String(it.x2 == null ? '' : it.x2).trim(), t, b.user || ''];
     const row = findRow_(sh, r => String(r[0]) === String(b.projectId) && Number(r[1]) === no);
+    const oldDetail = row < 0 ? '' : String(sh.getRange(row, hw).getValue() || '');
+    const vib = it.vib && typeof it.vib === 'object' ? vibClean_(it.vib) : null; // 진동: {x1:{L:{v,f},S:{v,f}}, x2:{...}}
+    const vals = [String(b.projectId), String(no), String(it.x1 == null ? '' : it.x1).trim(), String(it.x2 == null ? '' : it.x2).trim(), t, b.user || '', vib ? JSON.stringify(vib) : oldDetail];
     if (row < 0) appendText_(sh, vals); else sh.getRange(row, 1, 1, vals.length).setNumberFormat('@').setValues([vals]);
-    det.push(no + '. ' + def.name + ' X1=' + (vals[2] || '-') + ', X2=' + (vals[3] || '-'));
+    det.push(no + '. ' + def.name + (vib ? ' ' + vibText_(vib) : ' X1=' + (vals[2] || '-') + ', X2=' + (vals[3] || '-')));
   });
   touchProject_(prow, b.user);
   history_(b.user, 'measure', proj, null, (mfg ? '제조 · ' : '') + det.join(' / '));
   return bootstrap_();
+}
+
+// 진동 측정값 detail: keep only numeric-looking values and short file labels
+function vibClean_(v) {
+  const o = {};
+  ['x1', 'x2'].forEach(h => { const src = v[h] || {}; o[h] = {};
+    ['L', 'S'].forEach(k => { const c = src[k] || {}; const val = String(c.v == null ? '' : c.v).trim().slice(0, 20); o[h][k] = { v: val, f: val ? String(c.f || '').trim().slice(0, 40) : '' }; });
+  });
+  return o;
+}
+function vibText_(v) {
+  return ['x1', 'x2'].map(h => h.toUpperCase() + ' ' + ['L', 'S'].map(k => (k === 'L' ? 'LONG=' : 'SHORT=') + (v[h][k].v || '-') + (v[h][k].f ? '(' + v[h][k].f + ')' : '')).join(' ')).join(' / ');
 }
 
 // ===== FAT 그래프 PNG (측정값 업로드와 함께 Drive 저장) =====
