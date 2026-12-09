@@ -31,7 +31,7 @@
     data: null,
     names: (() => { try { return JSON.parse(LS.get(wsKey('track.names')) || 'null'); } catch (_) { return null; } })(),
     tab: (DEV ? ['projects', 'sync', 'ncr'] : ['projects', 'sync', 'ncr', 'fat', 'etc']).includes(LS.get(wsKey('track.tab'))) ? LS.get(wsKey('track.tab')) : 'board',
-    fatSub: ['res', 'vib'].includes(LS.get('track.fatSub')) ? LS.get('track.fatSub') : 'fat', // FAT 테스트: FAT | 진동 | Resolution 계산
+    fatSub: ['res', 'vib'].includes(LS.get('track.fatSub')) ? LS.get('track.fatSub') : 'fat', // FAT 테스트: FAT | Resolution 계산 | 진동
     etcSub: ['agree', 'minutes', 'refs', 'misc'].includes(LS.get('track.etcSub')) ? LS.get('track.etcSub') : 'agree',
     filter: 'active', q: '', group: '',
     openProjectId: null, openStep: null, openTrack: 'qa',
@@ -389,7 +389,7 @@
   const planH = () => Math.max(300, ...((state.data && state.data.layout) || []).map(l => Number(l.y) + Number(l.h) + 8));
   // floor plan always uses the full width (fit-to-screen shrinking removed on request); only re-fit card summaries
   function fitPlan() {
-    if (state.tab === 'board') { fitCards(); placeProcSide(); }
+    if (state.tab === 'board') { fitCards(); placeProcSide(); } else { const cl = document.getElementById('clCard'); if (cl) cl.classList.remove('auto-min'); }
   }
   // keep the process list in view while scrolling (stays within the floor plan's height)
   function followProcSide() {
@@ -401,7 +401,12 @@
     // reach the plan's bottom line when the page is scrolled to the end
     const s0 = window.scrollY + r.top - topbar - 12, s1 = document.documentElement.scrollHeight - window.innerHeight;
     const lerp = s1 > s0 ? max * Math.min(1, Math.max(0, (window.scrollY - s0) / (s1 - s0))) : (window.scrollY >= s1 - 1 ? max : 0);
-    side.style.top = Math.min(max, Math.max(stick, lerp)) + 'px';
+    let top = Math.min(max, Math.max(stick, lerp));
+    // keep clear of the bottom-left 변경사항 card (changelog.js)
+    const cl = document.getElementById('clCard');
+    if (cl) { const lim = cl.getBoundingClientRect().top - 10; const over = r.top + top + side.offsetHeight - lim; if (over > 0) top = Math.max(stick, top - over); }
+    side.style.top = top + 'px';
+    if (cl) { cl.classList.remove('auto-min'); const c = cl.getBoundingClientRect(), sr = side.getBoundingClientRect(); cl.classList.toggle('auto-min', sr.bottom > c.top && sr.top < c.bottom && sr.left < c.right); }
   }
   window.addEventListener('scroll', () => { if (state.tab === 'board') followProcSide(); }, { passive: true });
   // full process list in the free space left of the floor plan (plan size unchanged; hidden when there is no room)
@@ -410,7 +415,7 @@
     let side = $('#procSide');
     if (!side) { side = document.createElement('aside'); side.id = 'procSide'; side.className = 'proc-side'; wrap.appendChild(side); }
     const free = wrap.getBoundingClientRect().left;
-    if (window.innerWidth <= 900 || free < 112) { side.hidden = true; return; }
+    if (window.innerWidth <= 900 || free < 112) { side.hidden = true; const cl = document.getElementById('clCard'); if (cl) cl.classList.remove('auto-min'); return; }
     const w = Math.min(250, free - (free < 196 ? 10 : 20));
     side.style.width = w + 'px'; side.hidden = false;
     side.classList.toggle('compact', w < 176);
@@ -770,7 +775,7 @@
       const sel = p.state === 'active'
         ? `<select class="slotsel ${p.slot ? 'set' : ''}" data-pid="${esc(p.id)}" aria-label="배치">${slotOptions(p.slot, p, true)}</select>`
         : '<span class="shipbadge"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h11v9H3z"/><path d="M14 10h4l3 3v3h-7z"/><circle cx="7" cy="18" r="1.6"/><circle cx="17" cy="18" r="1.6"/></svg>출하완료</span>';
-      const cs = i.cur ? i.curGroup.map(s => `<span class="cs1">${i.curGroup.length > 1 ? '<span class="partag">병행</span>' : ''}<span class="t">${s.stepNo}. ${esc(s.stepName)}</span>${pill(s.status)}</span>`).join('') : `<span class="t">전 공정 완료</span>${pill('완료')}`;
+      const cs = i.cur ? (i.curGroup.length > 1 ? `<span class="cs-hd"><span class="partag">병행</span>${i.curGroup.length}개 공정</span>` : '') + i.curGroup.map(s => `<span class="cs1" title="${esc(s.stepNo + '. ' + s.stepName + ' (' + s.status + ')')}"><span class="t">${s.stepNo}. ${esc(s.stepName)}</span>${pill(s.status)}</span>`).join('') : `<span class="cs1"><span class="t">전 공정 완료</span>${pill('완료')}</span>`;
       return `<div class="prow ${state.psel.has(p.id) ? 'picked' : ''}" data-pid="${esc(p.id)}">
         <div class="ck"><input type="checkbox" data-pck="${esc(p.id)}" ${state.psel.has(p.id) ? 'checked' : ''} aria-label="선택"></div>
         <div class="sl">${sel}</div>
@@ -918,17 +923,23 @@
   const isMeasure = isMeasureQ;
   // 제조 FAT 측정값 are kept apart from 품질 (p.mfgMeas[no] = {x1, x2})
   const measSrc = (p, no, mfg) => (mfg ? ((p.mfgMeas || {})[no] || {}) : ((p.steps || []).find(x => Number(x.stepNo) === Number(no)) || {}));
-  // 진동 (FAT 측정(진동)): X1/X2 each hold LONG/SHORT max (MIN-MAX) + source file label; x1/x2 = larger of the two
+  // 진동 (FAT 측정(진동)): X1/X2 each hold LONG/SHORT and/or LEFT/RIGHT max (MIN-MAX) + source file label; x1/x2 = largest value
+  const VK = [['L', 'LONG'], ['S', 'SHORT'], ['LT', 'LEFT'], ['RT', 'RIGHT']];
+  const VKL = Object.fromEntries(VK);
+  const vibHas = (h, keys) => keys.some(x => h[x] && h[x].v);
   const isVib = (no) => measDefs().some(d => d.no === Number(no) && /진동/.test(d.name));
   const vibOf = (s) => { let o = null; try { o = s && s.vib ? (typeof s.vib === 'string' ? JSON.parse(s.vib) : s.vib) : null; } catch (_) { o = null; }
     const g = (h, k) => ({ v: String((o && o[h] && o[h][k] && o[h][k].v) || ''), f: String((o && o[h] && o[h][k] && o[h][k].f) || '') });
-    return { x1: { L: g('x1', 'L'), S: g('x1', 'S') }, x2: { L: g('x2', 'L'), S: g('x2', 'S') } }; };
-  const vibMax = (a, b) => { const xs = [a, b].map(x => String(x || '').trim()).filter(x => x !== '' && isFinite(Number(x))); return xs.length ? xs.reduce((m, x) => (Number(x) > Number(m) ? x : m)) : [a, b].map(x => String(x || '').trim()).find(Boolean) || ''; };
-  const vibFile = (f) => { const m = String(f || '').match(/(LONG|SHORT)?[_\s-]*(\d+)\s*$/i); return m ? m[2] : String(f || ''); };
-  const vibText = (s, k) => { const h = vibOf(s)[k]; const t = ['L', 'S'].filter(x => h[x].v).map(x => `${x === 'L' ? 'LONG' : 'SHORT'} ${h[x].v}${h[x].f ? ` (${vibFile(h[x].f)}번)` : ''}`); return t.length ? t.join(' · ') : String(s[k] || ''); };
+    const hh = (h) => Object.fromEntries(VK.map(([k]) => [k, g(h, k)]));
+    return { x1: hh('x1'), x2: hh('x2') }; };
+  const vibMax = (...a) => { const xs = a.map(x => String(x || '').trim()).filter(x => x !== '' && isFinite(Number(x))); return xs.length ? xs.reduce((m, x) => (Number(x) > Number(m) ? x : m)) : a.map(x => String(x || '').trim()).find(Boolean) || ''; };
+  const vibHMax = (h) => vibMax(...VK.map(([k]) => h[k].v));
+  const vibAny = (h) => VK.some(([k]) => h[k].v);
+  const vibFile = (f) => { const m = String(f || '').match(/(LONG|SHORT|LEFT|RIGHT)?[_\s-]*(\d+)\s*$/i); return m ? m[2] : String(f || ''); };
+  const vibText = (s, k) => { const h = vibOf(s)[k]; const t = VK.filter(([x]) => h[x].v).map(([x, l]) => `${l} ${h[x].v}${h[x].f ? ` (${vibFile(h[x].f)}번)` : ''}`); return t.length ? t.join(' · ') : String(s[k] || ''); };
   // p/mfg given -> '그래프 확인' button right of each value (enabled when a FAT graph PNG was uploaded for that track/step/hand); 진동은 그래프 없음
-  const measInputs = (no, s, p, mfg) => isVib(no) ? ['x1', 'x2'].map(k => { const h = vibOf(s)[k]; const legacy = !h.L.v && !h.S.v && String(s[k] || '').trim();
-    return `<span class="mxw vib"><span class="vh">${k.toUpperCase()}</span><span class="vcol">${['L', 'S'].map(x => `<label class="mx"><span>${x === 'L' ? 'LONG' : 'SHORT'}</span><input type="text" inputmode="decimal" data-mx="${no}" data-k="${k}${x}" value="${esc(h[x].v)}" placeholder="${legacy ? esc(legacy) : '값'}" title="${h[x].f ? esc(`파일 ${h[x].f}`) : ''}">${h[x].f ? `<em class="vf" title="${esc(h[x].f)}">${esc(vibFile(h[x].f))}번</em>` : ''}</label>`).join('')}</span></span>`; }).join('') : ['x1', 'x2'].map(k => {
+  const measInputs = (no, s, p, mfg) => isVib(no) ? ['x1', 'x2'].map(k => { const h = vibOf(s)[k]; const legacy = !vibAny(h) && String(s[k] || '').trim();
+    return `<span class="mxw vib"><span class="vh">${k.toUpperCase()}</span><span class="vcol">${VK.map(([x, l]) => `<label class="mx"><span>${l}</span><input type="text" inputmode="decimal" data-mx="${no}" data-k="${k}${x}" value="${esc(h[x].v)}" placeholder="${legacy ? esc(legacy) : '값'}" title="${h[x].f ? esc(`파일 ${h[x].f}`) : ''}">${h[x].f ? `<em class="vf" title="${esc(h[x].f)}">${esc(vibFile(h[x].f))}번</em>` : ''}</label>`).join('')}</span></span>`; }).join('') : ['x1', 'x2'].map(k => {
     const tr = mfg ? 'mfg' : 'qa'; const at = p && (p.fatGr || {})[`${tr}|${no}|${k.toUpperCase()}`];
     return `<span class="mxw"><label class="mx"><span>${k.toUpperCase()}</span><input type="text" inputmode="decimal" data-mx="${no}" data-k="${k}" value="${esc(s[k] || '')}" placeholder="값"></label>${p ? `<button type="button" class="btn ghost gbtn" data-graph="${tr}|${no}|${k.toUpperCase()}" ${at ? '' : 'disabled'} title="${at ? `업로드된 FAT 그래프 보기 (${esc(at)})` : 'FAT 테스트 탭에서 측정값을 업로드하면 그래프가 저장됩니다'}">그래프 확인</button>` : ''}</span>`;
   }).join('');
@@ -936,11 +947,11 @@
   function measChanges(p, onlyNo, mfg) {
     return measDefs().filter(d => !onlyNo || d.no === onlyNo).map(d => {
       const s = measSrc(p, d.no, mfg);
-      if (isVib(d.no)) { // LONG/SHORT inputs; file label kept only while the value is unchanged
+      if (isVib(d.no)) { // LONG/SHORT/LEFT/RIGHT inputs; file label kept only while the value is unchanged
         const ov = vibOf(s); const nv = { x1: {}, x2: {} }; let ch = false;
-        ['x1', 'x2'].forEach(h => ['L', 'S'].forEach(x => { const el = $(`#mBody [data-mx="${d.no}"][data-k="${h}${x}"]`); const v = el ? el.value.trim() : ov[h][x].v; if (v !== ov[h][x].v) ch = true; nv[h][x] = { v, f: v === ov[h][x].v ? ov[h][x].f : '' }; }));
+        ['x1', 'x2'].forEach(h => VK.forEach(([x]) => { const el = $(`#mBody [data-mx="${d.no}"][data-k="${h}${x}"]`); const v = el ? el.value.trim() : ov[h][x].v; if (v !== ov[h][x].v) ch = true; nv[h][x] = { v, f: v === ov[h][x].v ? ov[h][x].f : '' }; }));
         if (!ch) return null;
-        const xv = h => vibMax(nv[h].L.v, nv[h].S.v) || (ov[h].L.v || ov[h].S.v ? '' : String(s[h] || ''));
+        const xv = h => vibHMax(nv[h]) || (vibAny(ov[h]) ? '' : String(s[h] || ''));
         return { stepNo: d.no, x1: xv('x1'), x2: xv('x2'), vib: nv, old: null };
       }
       const get = k => { const el = $(`#mBody [data-mx="${d.no}"][data-k="${k}"]`); return el ? el.value.trim() : String(s[k] || ''); };
@@ -1119,7 +1130,7 @@
     body.scrollTop = scroll;
   }
   // 통합 project window: 제조 + 품질 steps, read-only
-  // 통합 창 맨 위: FAT 측정값 (제조 · 품질, 조회 전용). 진동 = LONG/SHORT 최대값 + 파일 번호, 그래프 없음
+  // 통합 창 맨 위: FAT 측정값 (제조 · 품질, 조회 전용). 진동 = LONG/SHORT/LEFT/RIGHT 최대값 + 파일 번호, 그래프 없음
   function roMeasHTML(p) {
     const defs = measDefs(); if (!defs.length) return '';
     const cell = (no, mfg, k) => { const s = measSrc(p, no, mfg); const t = isVib(no) ? vibText(s, k) : String(s[k] || '');
@@ -1402,7 +1413,7 @@
     } else if (k === 'ok') {
       const p = r.s.p; const i = projectInfo(p); const ty = p.slot ? slotTypes(p.slot) : [];
       slot = p.state !== 'active' ? '출하완료' : p.slot ? esc(slotName(p.slot)) + (ty.length ? ' [' + esc(ty.join('/')) + ']' : '') : '미배치';
-      cur = `<button class="sy-link" data-open="${esc(p.id)}">${i.cur ? i.curGroup.map(s => `${pill(s.status)} ${s.stepNo}. ${esc(s.stepName)}`).join(' + ') : `${pill('완료')} 전 공정 완료`}</button>`;
+      cur = `<button class="sy-link" data-open="${esc(p.id)}">${i.cur ? i.curGroup.map(s => `<span class="sy-c1">${pill(s.status)} ${s.stepNo}. ${esc(s.stepName)}</span>`).join('') : `${pill('완료')} 전 공정 완료`}</button>`;
     } else cur = '<span class="muted">관리 대상 아님</span>';
     return `<tr class="${k !== 'wait' ? 'done' : ''} ${on ? 'on' : ''}" data-name="${n}"><td class="ck"><input type="checkbox" data-ck="${n}" ${on ? 'checked' : ''} aria-label="선택"></td><td>${idx + 1}</td><td><span class="sy-st ${k}">${r.s.t}</span></td><td>${r.d ? r.d.replace(/-/g, '.') : (String(r.ship || '').trim() ? esc(r.ship) : '<span class="muted">미정</span>')}</td><td><b>${n}</b></td>${DEV ? `<td>${esc(r.type || '')}</td><td>${esc(r.cat || '')}</td>` : `<td>${esc(r.g)}</td><td>${esc(r.type)}</td>`}<td>${start}</td><td>${slot}</td><td>${cur}</td></tr>`;
   }
@@ -2304,7 +2315,7 @@
 
   // FAT 측정값 업로드는 건마다 비밀번호 입력 (세션에 저장하지 않음). 비밀번호 미설정 서버면 '' (묻지 않음), 취소 = false
   const uploadKey = async (mfg) => { const sc = mfg ? 'mfg' : ''; if (!keyRequired(sc)) return ''; const v = await askKey(sc, true); return v || false; };
-  // FAT 테스트 > 진동: 파일별 MIN-MAX 중 LONG/SHORT 최대값 -> 진동 공정 X1/X2 (다른 핸드 값 유지)
+  // FAT 테스트 > 진동: 파일별 MIN-MAX 중 구분(LONG/SHORT/LEFT/RIGHT)별 최대값 -> 진동 공정 X1/X2 (다른 핸드 값 유지)
   if (window.VibTab) window.VibTab.upload = async (u) => {
     const mfg = u.track === 'mfg';
     const p = activeProjects().find(x => x.projectName === u.proj);
@@ -2313,13 +2324,13 @@
     if (!def) { toast('진동 측정 공정을 찾을 수 없습니다', true); return false; }
     const s = measSrc(p, def.no, mfg); const ov = vibOf(s); const k = u.hand === 'X2' ? 'x2' : 'x1';
     const nv = JSON.parse(JSON.stringify(ov));
-    ['L', 'S'].forEach(x => { if (u[x] && u[x].v !== '') nv[k][x] = { v: u[x].v, f: u[x].f }; });
-    const line = (h) => ['L', 'S'].filter(x => h[x].v).map(x => `${x === 'L' ? 'LONG' : 'SHORT'} ${h[x].v}${h[x].f ? ` (${h[x].f})` : ''}`).join(' · ') || '-';
+    VK.forEach(([x]) => { if (u[x] && u[x].v !== '') nv[k][x] = { v: u[x].v, f: u[x].f }; });
+    const line = (h) => VK.filter(([x]) => h[x].v).map(([x, l]) => `${l} ${h[x].v}${h[x].f ? ` (${h[x].f})` : ''}`).join(' · ') || '-';
     const old = line(ov[k]);
     const ok = await confirmBox('진동 측정값 업로드', `${p.projectName}\n[${mfg ? '제조' : '품질'}] ${def.no}. ${def.name} · ${u.hand}\n${line(nv[k])}${old !== '-' ? `\n(기존 ${old} → 덮어쓰기)` : ''}`);
     if (!ok) return false;
     const key = await uploadKey(mfg); if (key === false) return false;
-    const xv = h => vibMax(nv[h].L.v, nv[h].S.v) || (ov[h].L.v || ov[h].S.v ? '' : String(s[h] || ''));
+    const xv = h => vibHMax(nv[h]) || (vibAny(ov[h]) ? '' : String(s[h] || ''));
     saveMeas(p.id, [{ stepNo: def.no, x1: xv('x1'), x2: xv('x2'), vib: nv }], `진동 측정값 업로드 완료 · ${mfg ? '제조' : '품질'} · ${p.projectName} ${u.hand}`, mfg, key);
     return true;
   };

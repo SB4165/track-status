@@ -6,10 +6,12 @@
   <title>트랙(Track)</title>
   <meta name="theme-color" content="#f4f5f7">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
-  <link rel="stylesheet" href="style.css?v=74">
+  <link rel="stylesheet" href="style.css?v=75">
   <style>
     /* process list: never taller than the visible window, so no step is cut off in short windows or inside the portal iframe */
     .proc-side { max-height: max(240px, calc(100vh - 126px)) !important; scrollbar-width: thin; }
+    .has-cl .proc-side { max-height: max(240px, calc(100vh - 230px)) !important; }
+    .has-cl.cl-mini .proc-side { max-height: max(240px, calc(100vh - 170px)) !important; }
     .proc-side.d3 li .nm { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   </style>
 </head>
@@ -57,7 +59,7 @@
       <button class="tab" role="tab" data-tab="ncr">부적합 처리현황 <span class="badge" id="ncrCnt" title="미처리 건수"></span></button>
     </nav>
 
-    <nav class="dashtabs subnav" id="fatTabs" role="tablist" aria-label="FAT 테스트 구분" hidden><button type="button" class="dtab" data-ftab="fat">FAT</button><button type="button" class="dtab" data-ftab="vib">진동</button><button type="button" class="dtab" data-ftab="res">Resolution 계산</button></nav>
+    <nav class="dashtabs subnav" id="fatTabs" role="tablist" aria-label="FAT 테스트 구분" hidden><button type="button" class="dtab" data-ftab="fat">FAT</button><button type="button" class="dtab" data-ftab="res">Resolution 계산</button><button type="button" class="dtab" data-ftab="vib">진동</button></nav>
     <nav class="dashtabs subnav" id="etcTabs" role="tablist" aria-label="기타 구분" hidden><button type="button" class="dtab" data-etab="agree">협의사항</button><button type="button" class="dtab" data-etab="minutes">회의록</button><button type="button" class="dtab" data-etab="refs">참고자료</button><button type="button" class="dtab" data-etab="misc">기타</button></nav>
 
     <!-- Board view -->
@@ -185,7 +187,8 @@
   <script src="config.js?v=59"></script>
   <script src="fat.js?v=67"></script>
   <script src="res.js?v=61"></script>
-  <script src="vib.js?v=1"></script>
-  <script src="app.js?v=72"></script>
+  <script src="vib.js?v=2"></script>
+  <script src="app.js?v=73"></script>
+  <script src="changelog.js?v=1"></script>
 </body>
 </html>
