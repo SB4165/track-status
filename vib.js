@@ -1,14 +1,18 @@
 // FAT 테스트 > 진동 — 진동 측정 CSV 여러 개를 브라우저에서 읽어 파일별 MIN-MAX(P-P)를 계산 (서버 전송 없음)
 // CSV: '#-OVER…' 머리/구분 줄 + 값(mm) 1열. 절댓값 ABN_LIMIT 이상은 센서 범위 초과로 보고 제외.
-// LONG / SHORT 각각 MIN-MAX가 가장 큰 파일의 값과 파일 번호를 진동 공정 X1/X2 측정값으로 업로드 (app.js VibTab.upload)
+// LONG / SHORT / LEFT / RIGHT 각각 MIN-MAX가 가장 큰 파일의 값과 파일 번호를 진동 공정 X1/X2 측정값으로 업로드 (app.js VibTab.upload)
+// 파일명 구분 그대로 기록: LONG·SHORT 파일은 LONG·SHORT, LEFT·RIGHT 파일은 LEFT·RIGHT (서로 변환하지 않음)
 (function (root) {
   'use strict';
   const ABN_LIMIT = 10; // mm
   const LSK = 'track.vib';
+  const KINDS = [['L', 'LONG'], ['S', 'SHORT'], ['LT', 'LEFT'], ['RT', 'RIGHT']]; // detail keys (L/S = 기존 데이터 호환)
+  const KLBL = Object.fromEntries(KINDS);
+  const KORD = (k) => { const i = KINDS.findIndex(x => x[0] === k); return i < 0 ? 99 : i; };
   // ---- pure core (tests/vib.test.js) ----
   function parseName(name) {
     const base = String(name || '').replace(/\.[^.]*$/, '');
-    const kind = /LONG/i.test(base) ? 'L' : /SHORT/i.test(base) ? 'S' : '';
+    const kind = /LONG/i.test(base) ? 'L' : /SHORT/i.test(base) ? 'S' : /LEFT/i.test(base) ? 'LT' : /RIGHT/i.test(base) ? 'RT' : '';
     const hm = base.match(/(?:^|[^A-Z0-9])X([12])(?:[^0-9]|$)/i);
     const nm = base.match(/(\d+)\s*$/);
     const pm = base.match(/^(.*?)[_\s-]*X[12](?:[^0-9]|$)/i);
@@ -31,17 +35,17 @@
   // largest P-P per kind; tie -> lower file number (first in sorted order)
   function best(files) {
     const out = {};
-    ['L', 'S'].forEach(k => {
+    KINDS.forEach(([k]) => {
       let b = null;
       files.filter(f => f.kind === k && f.pp != null).forEach(f => { if (!b || Number(f4(f.pp)) > Number(f4(b.pp))) b = f; });
       out[k] = b;
     });
     return out;
   }
-  const sortFiles = (a, b) => (a.kind || 'Z').localeCompare(b.kind || 'Z') || (Number(a.no) || 0) - (Number(b.no) || 0) || a.name.localeCompare(b.name);
-  const fileLabel = (f) => `${f.kind === 'L' ? 'LONG' : f.kind === 'S' ? 'SHORT' : ''}_${f.no || '?'}`;
+  const sortFiles = (a, b) => KORD(a.kind) - KORD(b.kind) || (Number(a.no) || 0) - (Number(b.no) || 0) || a.name.localeCompare(b.name);
+  const fileLabel = (f) => `${KLBL[f.kind] || ''}_${f.no || '?'}`;
 
-  if (typeof document === 'undefined') { root.VibCore = { parseName, calcText, best, f4, fileLabel, ABN_LIMIT }; return; }
+  if (typeof document === 'undefined') { root.VibCore = { parseName, calcText, best, f4, fileLabel, ABN_LIMIT, KINDS }; return; }
 
   // ---- UI ----
   const $ = (s, el = document) => el.querySelector(s);
@@ -65,7 +69,7 @@
             <label><span>핸드</span><span class="seg" data-vb="hand"><button type="button" data-v="X1">X1</button><button type="button" data-v="X2">X2</button></span></label>
           </div>
           <label class="vib-drop" id="vbDrop"><input type="file" id="vbFile" accept=".csv,.txt,text/csv,text/plain" multiple hidden>
-            <b>CSV 파일 선택 또는 끌어다 놓기</b><span>여러 개 선택 가능 · 파일명의 LONG/SHORT, X1/X2, 끝 번호(_001)를 자동 인식</span></label>
+            <b>CSV 파일 선택 또는 끌어다 놓기</b><span>여러 개 선택 가능 · 파일명의 LONG/SHORT/LEFT/RIGHT, X1/X2, 끝 번호(_001)를 자동 인식</span></label>
           <div class="vib-act"><span class="hint" id="vbMeta"></span><button type="button" class="btn ghost" id="vbClear">초기화</button></div>
           <div class="hint vib-rule">MIN-MAX = 파일 안의 (최대값 − 최소값). 절댓값 ${ABN_LIMIT}mm 이상인 값은 센서 범위 초과로 보고 제외합니다.</div>
         </section>
@@ -125,19 +129,19 @@
     document.querySelectorAll('#vbInfo [data-vb]').forEach(g => g.querySelectorAll('button').forEach(b => b.classList.toggle('on', st[g.dataset.vb] === b.dataset.v)));
     const fs = st.files; const b = best(fs);
     const hands = [...new Set(fs.map(f => f.hand).filter(Boolean))];
-    $('#vbMeta').textContent = st.busy ? '계산 중…' : fs.length ? `${fs.length}개 파일 · LONG ${fs.filter(f => f.kind === 'L').length} · SHORT ${fs.filter(f => f.kind === 'S').length}${fs.some(f => !f.kind) ? ` · 구분 불가 ${fs.filter(f => !f.kind).length}` : ''}` : '';
-    const card = (k) => { const f = b[k]; return `<div class="fs ${f ? 'key' : ''}"><span>${k === 'L' ? 'LONG' : 'SHORT'} 최대 MIN-MAX</span><b>${f ? f4(f.pp) : '<span class="muted">-</span>'}</b>${f ? `<small>${esc(fileLabel(f))} · ${esc(f.name)}</small>` : ''}</div>`; };
+    $('#vbMeta').textContent = st.busy ? '계산 중…' : fs.length ? `${fs.length}개 파일${KINDS.filter(([k]) => fs.some(f => f.kind === k)).map(([k, l]) => ` · ${l} ${fs.filter(f => f.kind === k).length}`).join('')}${fs.some(f => !f.kind) ? ` · 구분 불가 ${fs.filter(f => !f.kind).length}` : ''}` : '';
+    const card = (k) => { const f = b[k]; return `<div class="fs ${f ? 'key' : ''}"><span>${KLBL[k]} 최대 MIN-MAX</span><b>${f ? f4(f.pp) : '<span class="muted">-</span>'}</b>${f ? `<small>${esc(fileLabel(f))} · ${esc(f.name)}</small>` : ''}</div>`; };
     const warn = [];
     if (hands.length > 1) warn.push('X1·X2 파일이 섞여 있습니다 — 한 핸드씩 올려 주세요');
     if (st.hand && hands.length === 1 && hands[0] !== st.hand) warn.push(`파일명은 ${hands[0]}인데 핸드가 ${st.hand}로 선택되어 있습니다`);
-    if (fs.some(f => !f.kind)) warn.push('파일명에 LONG/SHORT가 없는 파일은 업로드에서 제외됩니다');
+    if (fs.some(f => !f.kind)) warn.push('파일명에 LONG/SHORT/LEFT/RIGHT가 없는 파일은 업로드에서 제외됩니다');
     if (fs.some(f => f.n === 0)) warn.push('값을 읽지 못한 파일이 있습니다');
-    $('#vbSum').innerHTML = fs.length ? `<div class="vib-cards">${card('L')}${card('S')}</div>${warn.map(w => `<div class="fat-warn">${esc(w)}</div>`).join('')}` : '<div class="fat-none">진동 CSV 파일을 선택하면 파일별 MIN-MAX와 최대값이 표시됩니다</div>';
-    $('#vbTbl').innerHTML = fs.length ? `<thead><tr><th>구분</th><th>번호</th><th>파일</th><th>값 개수</th><th>제외</th><th>MIN</th><th>MAX</th><th>MIN-MAX</th><th></th></tr></thead><tbody>${fs.map((f, i) => `<tr class="${b[f.kind] === f ? 'top' : ''}"><td>${f.kind === 'L' ? 'LONG' : f.kind === 'S' ? 'SHORT' : '<span class="muted">?</span>'}</td><td>${esc(f.no || '-')}</td><td class="fn" title="${esc(f.name)}">${esc(f.name)}</td><td>${f.n.toLocaleString()}</td><td>${f.excl ? `<span class="ex">${f.excl}</span>` : '0'}</td><td>${f4(f.min)}</td><td>${f4(f.max)}</td><td><b>${f4(f.pp)}</b>${b[f.kind] === f ? ' <em class="mx-tag">최대</em>' : ''}</td><td><button type="button" class="ib" data-rm="${i}" title="목록에서 빼기" aria-label="목록에서 빼기">×</button></td></tr>`).join('')}</tbody>` : '';
-    const up = $('#vbUpload'); const ready = (b.L || b.S) && hands.length <= 1;
+    $('#vbSum').innerHTML = fs.length ? `<div class="vib-cards">${KINDS.filter(([k]) => fs.some(f => f.kind === k)).map(([k]) => card(k)).join('')}</div>${warn.map(w => `<div class="fat-warn">${esc(w)}</div>`).join('')}` : '<div class="fat-none">진동 CSV 파일을 선택하면 파일별 MIN-MAX와 최대값이 표시됩니다</div>';
+    $('#vbTbl').innerHTML = fs.length ? `<thead><tr><th>구분</th><th>번호</th><th>파일</th><th>값 개수</th><th>제외</th><th>MIN</th><th>MAX</th><th>MIN-MAX</th><th></th></tr></thead><tbody>${fs.map((f, i) => `<tr class="${b[f.kind] === f ? 'top' : ''}"><td>${KLBL[f.kind] || '<span class="muted">?</span>'}</td><td>${esc(f.no || '-')}</td><td class="fn" title="${esc(f.name)}">${esc(f.name)}</td><td>${f.n.toLocaleString()}</td><td>${f.excl ? `<span class="ex">${f.excl}</span>` : '0'}</td><td>${f4(f.min)}</td><td>${f4(f.max)}</td><td><b>${f4(f.pp)}</b>${b[f.kind] === f ? ' <em class="mx-tag">최대</em>' : ''}</td><td><button type="button" class="ib" data-rm="${i}" title="목록에서 빼기" aria-label="목록에서 빼기">×</button></td></tr>`).join('')}</tbody>` : '';
+    const up = $('#vbUpload'); const ready = KINDS.some(([k]) => b[k]) && hands.length <= 1;
     up.disabled = !ready;
     up.textContent = st.track ? `측정값 업로드 (${st.track === 'mfg' ? '제조' : '품질'})` : '측정값 업로드 (구분 선택)';
-    up.title = '진동 공정의 선택한 핸드(X1/X2)에 LONG·SHORT 최대값과 파일 번호를 저장 — 업로드할 때마다 비밀번호 입력';
+    up.title = '진동 공정의 선택한 핸드(X1/X2)에 파일 구분(LONG·SHORT / LEFT·RIGHT)별 최대값과 파일 번호를 저장 — 업로드할 때마다 비밀번호 입력';
   }
   async function upload() {
     const miss = [];
@@ -146,8 +150,9 @@
     if (miss.length) { miss.forEach(([k]) => { const el = k === 'proj' ? $('#vbProj') : $(`#vbInfo [data-vb="${k}"]`); if (el) el.classList.add('miss'); }); toast('입력해 주세요: ' + miss.map(x => x[1]).join(', '), true); return; }
     if (!root.VibTab.upload) { toast('업로드 기능을 불러오지 못했습니다', true); return; }
     const b = best(st.files); const one = (f) => (f ? { v: f4(f.pp), f: fileLabel(f) } : { v: '', f: '' });
-    await root.VibTab.upload({ track: st.track, proj: st.proj, hand: st.hand, L: one(b.L), S: one(b.S) });
+    const u = { track: st.track, proj: st.proj, hand: st.hand }; KINDS.forEach(([k]) => { u[k] = one(b[k]); });
+    await root.VibTab.upload(u);
   }
   root.VibTab = { setProjects(l) { PROJECTS = l || { qa: [], mfg: [] }; renderProj(); }, show() { build(); }, upload: null };
-  root.VibCore = { parseName, calcText, best, f4, fileLabel, ABN_LIMIT };
+  root.VibCore = { parseName, calcText, best, f4, fileLabel, ABN_LIMIT, KINDS };
 })(typeof window !== 'undefined' ? window : globalThis);

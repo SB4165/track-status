@@ -163,7 +163,7 @@ const SHEETS = {
   Projects: ['id', 'slot', 'projectName', 'state', 'summaryProgress', 'summaryIssue', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'],
   Steps:    ['projectId', 'stepNo', 'stepName', 'status', 'startDate', 'endDate', 'owner', 'progress', 'issue', 'fileRequired', 'fileCount', 'fileCheckedAt', 'updatedAt', 'updatedBy'],
   Notes:    ['id', 'content', 'updatedAt', 'updatedBy', 'style'],
-  Measures: ['projectId', 'stepNo', 'x1', 'x2', 'updatedAt', 'updatedBy', 'detail'], // detail = 진동 LONG/SHORT JSON
+  Measures: ['projectId', 'stepNo', 'x1', 'x2', 'updatedAt', 'updatedBy', 'detail'], // detail = 진동 LONG/SHORT/LEFT/RIGHT JSON
   Checks:   ['projectId', 'stepNo', 'checks', 'updatedAt', 'updatedBy'],
   MfgSteps: ['projectId', 'stepNo', 'stepName', 'status', 'startDate', 'endDate', 'owner', 'progress', 'issue', 'fileRequired', 'fileCount', 'fileCheckedAt', 'updatedAt', 'updatedBy'],
   History:  ['at', 'by', 'action', 'projectId', 'projectName', 'slot', 'stepNo', 'stepName', 'status', 'startDate', 'endDate', 'owner', 'progress', 'issue', 'detail'],
@@ -788,15 +788,17 @@ function saveMeasure_(b) {
 }
 
 // 진동 측정값 detail: keep only numeric-looking values and short file labels
+// keys: L=LONG, S=SHORT, LT=LEFT, RT=RIGHT (파일명 구분 그대로)
+const VIB_KEYS = [['L', 'LONG'], ['S', 'SHORT'], ['LT', 'LEFT'], ['RT', 'RIGHT']];
 function vibClean_(v) {
   const o = {};
   ['x1', 'x2'].forEach(h => { const src = v[h] || {}; o[h] = {};
-    ['L', 'S'].forEach(k => { const c = src[k] || {}; const val = String(c.v == null ? '' : c.v).trim().slice(0, 20); o[h][k] = { v: val, f: val ? String(c.f || '').trim().slice(0, 40) : '' }; });
+    VIB_KEYS.forEach(([k]) => { const c = src[k] || {}; const val = String(c.v == null ? '' : c.v).trim().slice(0, 20); o[h][k] = { v: val, f: val ? String(c.f || '').trim().slice(0, 40) : '' }; });
   });
   return o;
 }
 function vibText_(v) {
-  return ['x1', 'x2'].map(h => h.toUpperCase() + ' ' + ['L', 'S'].map(k => (k === 'L' ? 'LONG=' : 'SHORT=') + (v[h][k].v || '-') + (v[h][k].f ? '(' + v[h][k].f + ')' : '')).join(' ')).join(' / ');
+  return ['x1', 'x2'].map(h => { const ks = VIB_KEYS.filter(([k]) => v[h][k].v); return h.toUpperCase() + ' ' + (ks.length ? ks.map(([k, l]) => l + '=' + v[h][k].v + (v[h][k].f ? '(' + v[h][k].f + ')' : '')).join(' ') : '-'); }).join(' / ');
 }
 
 // ===== FAT 그래프 PNG (측정값 업로드와 함께 Drive 저장) =====
