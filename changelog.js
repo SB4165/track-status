@@ -1,9 +1,10 @@
-// 변경사항 (업데이트 이력) — 좌측 하단 카드 + 이력 창. 품질팀 업무 포털의 '변경사항'과 같은 형식.
+// 변경사항 (업데이트 이력) — 머리글 오른쪽 버튼(최근 접속 · 현재 시각) + 이력 창. Ninebell_Defect-Label 사이트와 같은 형식.
 // 새 배포 때 CHANGELOG 맨 앞에 항목을 추가하면 카드 버전·이력 창이 함께 바뀝니다.
 // cat: 'feat' 기능 추가 | 'impr' 개선 | 'fix' 오류 수정
 (function (root) {
   'use strict';
   const CHANGELOG = [
+    { v: 'v76', d: '2026-12-09', cat: 'impr', t: '변경사항을 머리글 오른쪽 · 업데이트 이력 창 형식 변경', b: ['좌측 하단 카드를 없애고 머리글 오른쪽에 [변경사항 버전] · 최근 접속 · 현재 시각을 표시합니다 (휴대폰 화면에서는 숨김).', '[변경사항]을 누르면 업데이트 이력 창이 열립니다 (검색 · 분류 거르기 · 자세히).', '새 버전이 나오면 아직 안 본 사람에게 빨간 점이 표시됩니다.'] },
     { v: 'v75', d: '2026-12-09', cat: 'fix', t: '프로젝트 목록 병행 공정 겹침 수정', b: ['프로젝트 목록 \'현재 공정\' 열에서 병행 공정(예: 12~15번)이 옆 진척률 칸과 겹치던 문제를 고쳤습니다.', '병행 공정은 \'병행 n개 공정\' 표시 아래 한 줄에 하나씩 표시됩니다.', '프로젝트 동기화 탭의 \'사이트 현재 공정\'도 같은 방식으로 표시합니다.'] },
     { v: 'v75', d: '2026-12-09', cat: 'feat', t: '진동 CSV 파일명 LEFT/RIGHT 인식', b: ['파일명에 LEFT 또는 RIGHT가 있으면 자동 인식합니다.', 'LEFT/RIGHT 파일은 LEFT/RIGHT 값으로, LONG/SHORT 파일은 LONG/SHORT 값으로 그대로 기록합니다 (서로 변환하지 않음).', '프로젝트 창 진동 측정값에 LEFT/RIGHT 입력칸이 추가되었습니다.'] },
     { v: 'v75', d: '2026-12-09', cat: 'impr', t: 'FAT 테스트 하위 탭 순서 · 변경사항 표시', b: ['FAT 테스트 하위 탭 순서: FAT · Resolution 계산 · 진동 (진동을 맨 오른쪽으로).', '좌측 하단에 \'변경사항\' 카드를 추가했습니다. 누르면 이 업데이트 이력이 열립니다.'] },
@@ -37,14 +38,14 @@
     { v: 'v10', d: '2026-10-22', cat: 'feat', t: '프로젝트 동기화 탭', b: ['참조 시트 프로젝트를 동기화해 등록합니다.'] },
     { v: 'v1', d: '2026-10-21', cat: 'feat', t: '트랙 진행현황 사이트 구축', b: ['배치도 형태의 진행현황, 프로젝트별 공정 상태·일정·담당자·이슈 관리.'] },
   ];
-  const CATS = [['feat', '기능 추가'], ['impr', '개선'], ['fix', '오류 수정']];
-  const CATL = Object.fromEntries(CATS);
+  const CATS = [['feat', '기능 추가', 'k-add'], ['impr', '개선', 'k-imp'], ['fix', '수정', 'k-fix']];
+  const CAT = Object.fromEntries(CATS.map(([k, l, c]) => [k, { l, c }]));
   const CUR = CHANGELOG[0].v;
   const LS = { get(k) { try { return localStorage.getItem(k); } catch (_) { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (_) { /* ignore */ } } };
   const SS = { get(k) { try { return sessionStorage.getItem(k); } catch (_) { return null; } }, set(k, v) { try { sessionStorage.setItem(k, v); } catch (_) { /* ignore */ } } };
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const pad = (n) => String(n).padStart(2, '0');
-  const fmtAt = (t) => { const d = new Date(Number(t)); return isNaN(d) ? '-' : `${d.getFullYear()}. ${pad(d.getMonth() + 1)}. ${pad(d.getDate())}. ${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+  const fmtAt = (t) => { const d = new Date(Number(t)); return isNaN(d) ? '-' : `${d.getFullYear()}.${pad(d.getMonth() + 1)}.${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`; };
   const fmtClock = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   const dotDate = (s) => String(s).replace(/-/g, '.');
 
@@ -56,29 +57,18 @@
     return prev;
   }
 
-  function mountCard() {
-    if (document.getElementById('clCard')) return;
+  function mountInfo() {
+    const btn = document.getElementById('vbtn'); if (!btn || btn.dataset.on) return;
+    btn.dataset.on = '1';
     const prev = lastVisit();
-    const el = document.createElement('aside');
-    el.id = 'clCard'; el.className = 'cl-card';
-    el.innerHTML = `
-      <button type="button" class="cl-row cl-open" id="clOpen" title="업데이트 이력 보기">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17l6-6 4 4 8-8"/><path d="M15 7h6v6"/></svg>
-        <span class="cl-l">변경사항</span><span class="cl-new" id="clNew" hidden>NEW</span><b class="cl-v">${esc(CUR)}</b></button>
-      <div class="cl-row cl-meta"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></svg><span class="cl-l">최근 접속</span><span class="cl-t">${prev ? esc(fmtAt(prev)) : '처음 접속'}</span></div>
-      <div class="cl-row cl-meta"><i class="cl-dot" aria-hidden="true"></i><span class="cl-l">현재</span><span class="cl-t" id="clNow">${fmtClock(new Date())}</span></div>
-      <button type="button" class="cl-min" id="clMin" title="접기" aria-label="접기">‹</button>`;
-    document.body.appendChild(el);
-    document.body.classList.add('has-cl');
-    const setMin = (m) => { el.classList.toggle('min', m); document.body.classList.toggle('cl-mini', m); const b = el.querySelector('#clMin'); b.textContent = m ? '›' : '‹'; b.title = m ? '펼치기' : '접기'; b.setAttribute('aria-label', b.title); LS.set('track.cl.min', m ? '1' : ''); };
-    setMin(LS.get('track.cl.min') === '1');
-    el.querySelector('#clMin').addEventListener('click', () => setMin(!el.classList.contains('min')));
-    el.querySelector('#clOpen').addEventListener('click', open);
-    const nowEl = el.querySelector('#clNow');
-    setInterval(() => { nowEl.textContent = fmtClock(new Date()); }, 1000);
+    document.getElementById('vver').textContent = CUR;
+    document.getElementById('vlast').textContent = prev ? fmtAt(prev) : '처음 접속';
+    const now = document.getElementById('vnow');
+    const tick = () => { now.textContent = fmtClock(new Date()); }; tick(); setInterval(tick, 1000);
+    btn.addEventListener('click', open);
     markNew();
   }
-  function markNew() { const n = document.getElementById('clNew'); if (n) n.hidden = LS.get('track.cl.seen') === CUR; }
+  function markNew() { const b = document.getElementById('vbtn'); if (b) b.classList.toggle('isnew', LS.get('track.cl.seen') !== CUR); }
 
   const F = { q: '', cat: '' };
   let lastFocus = null;
@@ -90,25 +80,18 @@
     ov.id = 'clOv'; ov.className = 'overlay cl-ov';
     ov.innerHTML = `
       <div class="cl-sheet" role="dialog" aria-modal="true" aria-labelledby="clTitle">
-        <div class="cl-head"><div><small>변경 이력</small><h2 id="clTitle">업데이트 이력</h2><p>트랙(Track) 사이트에 추가 · 개선된 내용을 버전별로 확인하세요.</p></div>
-          <button type="button" class="icon-btn cl-x" data-cl-close title="닫기" aria-label="닫기">×</button></div>
-        <div class="cl-tools">
-          <input type="search" class="in" id="clQ" placeholder="버전 · 제목 · 본문 검색" value="${esc(F.q)}">
-          <select class="in" id="clCat"><option value="">전체</option>${CATS.map(([k, l]) => `<option value="${k}" ${F.cat === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
-          <button type="button" class="btn" data-cl-close>이전 작업으로</button>
-        </div>
-        <div class="cl-body" id="clBody"></div>
+        <div class="cl-head"><h3 id="clTitle">업데이트 이력</h3>
+          <input type="search" class="in" id="clQ" placeholder="버전 · 제목 · 본문 검색" autocomplete="off" value="${esc(F.q)}">
+          <select id="clCat" aria-label="분류"><option value="">전체</option>${CATS.map(([k, l]) => `<option value="${k}" ${F.cat === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+        <div class="cl-list" id="clBody"></div>
+        <div class="cl-foot"><span id="clCnt"></span><button type="button" class="btn" data-cl-close>닫기</button></div>
       </div>`;
     document.body.appendChild(ov);
-    ov.addEventListener('click', (e) => {
-      if (e.target.closest('[data-cl-close]')) { close(); return; }
-      const t = e.target.closest('.cl-it > .cl-tg'); if (t) { const it = t.parentElement; it.classList.toggle('open'); t.setAttribute('aria-expanded', it.classList.contains('open')); }
-    });
+    ov.addEventListener('click', (e) => { if (e.target === ov || e.target.closest('[data-cl-close]')) close(); });
     ov.querySelector('#clQ').addEventListener('input', (e) => { F.q = e.target.value; paint(); });
     ov.querySelector('#clCat').addEventListener('change', (e) => { F.cat = e.target.value; paint(); });
     document.addEventListener('keydown', onKey);
     paint();
-    ov.querySelector('#clQ').focus();
   }
   function onKey(e) { if (e.key === 'Escape') close(); }
   function close() {
@@ -119,20 +102,15 @@
   function paint() {
     const body = document.getElementById('clBody'); if (!body) return;
     const q = F.q.trim().toLowerCase();
-    const list = CHANGELOG.filter(x => (!F.cat || x.cat === F.cat) && (!q || [x.v, x.t, x.d, CATL[x.cat]].concat(x.b).join(' ').toLowerCase().includes(q)));
-    if (!list.length) { body.innerHTML = '<div class="cl-none">조건에 맞는 이력이 없습니다.</div>'; return; }
-    const days = []; list.forEach(x => { let g = days.find(d => d.d === x.d); if (!g) days.push(g = { d: x.d, v: x.v, items: [] }); g.items.push(x); });
-    const firstOpen = !q && !F.cat; // 기본 화면: 최신 항목들만 펼침
-    body.innerHTML = days.map((g, gi) => `
-      <section class="cl-day">
-        <div class="cl-when"><b>${esc(g.v)}</b><span>${esc(dotDate(g.d))}</span><i aria-hidden="true"></i></div>
-        <div class="cl-box">${CATS.filter(([k]) => g.items.some(x => x.cat === k)).map(([k, l]) => { const its = g.items.filter(x => x.cat === k);
-          return `<div class="cl-cat"><div class="cl-ch">${l} <span class="cl-n">${its.length}건</span></div>${its.map(x => { const op = (firstOpen && gi === 0) || !!q;
-            return `<div class="cl-it ${op ? 'open' : ''}"><div class="cl-tt"><span class="cl-badge ${x.v === CUR ? 'cur' : ''}">${esc(x.v)}</span><b>${esc(x.t)}</b></div>
-              <button type="button" class="cl-tg" aria-expanded="${op}">자세히</button><div class="cl-detail">${x.b.map(l2 => `<p>${esc(l2)}</p>`).join('')}</div></div>`; }).join('')}</div>`; }).join('')}</div>
-      </section>`).join('');
+    const list = CHANGELOG.filter(x => (!F.cat || x.cat === F.cat) && (!q || [x.v, x.t, x.d, CAT[x.cat].l].concat(x.b).join(' ').toLowerCase().includes(q)));
+    document.getElementById('clCnt').textContent = `${list.length}건 · 현재 ${CUR}`;
+    if (!list.length) { body.innerHTML = '<div class="cl-empty">조건에 맞는 이력이 없습니다.</div>'; return; }
+    body.innerHTML = list.map((x, i) => `
+      <div class="cl-it ${i === 0 && x === CHANGELOG[0] ? 'cur' : ''}"><div><div class="cv">${esc(x.v)}</div><div class="cd">${esc(dotDate(x.d))}</div></div>
+        <div class="ct"><span class="cbadge ${CAT[x.cat].c}">${CAT[x.cat].l}</span><span>${esc(x.t)}</span></div>
+        <details ${(i === 0 && x === CHANGELOG[0]) || q ? 'open' : ''}><summary>자세히</summary><ul>${x.b.map(l => `<li>${esc(l)}</li>`).join('')}</ul></details></div>`).join('');
   }
 
   root.TrackChangelog = { open, close, CHANGELOG, CUR };
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mountCard); else mountCard();
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mountInfo); else mountInfo();
 })(window);
