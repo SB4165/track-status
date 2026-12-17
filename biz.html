@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
   <link rel="stylesheet" href="style.css?v=76">
   <link rel="stylesheet" href="biz.css?v=1">
+  <link rel="stylesheet" href="biz2.css?v=1">
 </head>
 <body class="biz">
   <header class="topbar">
@@ -17,13 +18,17 @@
       </div>
       <nav class="tabs" id="bzTabs" role="tablist" aria-label="비즈타워 탭"></nav>
       <div class="actions">
-        <button class="btn ghost" id="userBtn" title="작성자 이름">
+        <button class="btn ghost" id="adminBtn" title="관리자 메뉴 (비밀번호 변경)">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z"/><circle cx="12" cy="11" r="2.2"/><path d="M12 13.2V16"/></svg>
+          <span class="hide-sm">관리자</span>
+        </button>
+        <button class="btn ghost" id="userBtn" title="사용자 선택·추가 (비즈타워 전용 목록)">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7"/></svg>
           <span id="userName" class="hide-sm">이름 설정</span>
         </button>
-        <button class="btn" id="capBtn" title="지금 보이는 탭 전체를 이미지로 복사 (안 되면 PNG 저장)">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/></svg>
-          <span class="hide-sm">전체 화면 캡처</span>
+        <button class="btn ghost" id="logoutBtn" title="로그아웃 (초기화) — 이 브라우저의 작성자 선택과 입력한 비밀번호를 모두 지웁니다">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="M10 17l-5-5 5-5"/><path d="M5 12h11"/></svg>
+          <span class="hide-sm">로그아웃</span>
         </button>
         <div class="act-col">
           <button class="btn" id="refreshBtn" title="새로고침">
@@ -34,6 +39,12 @@
         </div>
       </div>
     </div>
+    <div class="vrow"><div class="vinfo" id="vinfo">
+      <span class="vi bz-q" id="bzQueue" hidden></span>
+      <button type="button" class="vbtn" id="vbtn" title="업데이트 이력 보기">변경사항 <b id="vver"></b><span class="new" aria-hidden="true"></span></button>
+      <span class="vi">최근 접속 <b id="vlast">-</b></span>
+      <span class="vi"><span class="dot" aria-hidden="true"></span>현재 <b id="vnow">-</b></span>
+    </div></div>
   </header>
 
   <main class="wrap" id="bzMain">
@@ -57,8 +68,10 @@
     </div>
   </div>
   <div class="toast" id="toast" hidden></div>
+  <div id="capHost" aria-hidden="true"></div>
 
   <script src="config.js?v=59"></script>
-  <script src="biz.js?v=1"></script>
+  <script src="biz.js?v=2"></script>
+  <script src="changelog.js?v=4"></script>
 </body>
 </html>
