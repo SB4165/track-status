@@ -1,0 +1,409 @@
+/**
+ * 비즈타워 (ws=biz) — 성남 프로젝트 장비별 이슈 · 조치현황
+ * Called from Code.gs doGet/doPost (ws === 'biz') and autoSyncNcr (hourly).
+ * Own DB spreadsheet (Script Property BIZ_DB_ID, created on first use); password = WRITE_KEY (품질).
+ * Projects: BACKLOG SYSTEM rows whose 사업장 contains 성남 (PROJECT NO. + TYPE + Factory Out Date).
+ * Issues: synced one-way for projects placed in 1·2공장 from 수입/공정 부적합 (YYYY) + 품질검수(제조) 부적합 (YYYY)
+ *   (rows whose 조치사항 is 자체처리 / 정상진행 are skipped); 3공장 · 수입검사 issues are typed on the site.
+ */
+const BIZ_SITE_TEXT = '성남';
+const BIZ_SKIP_ACTIONS = ['자체처리', '정상진행'];
+const BIZ_STATUSES = ['미조치', '조치중', '완료', '보류'];
+const BIZ_TABS = { '1': '1공장', '2': '2공장', '3': '3공장', in: '수입검사' };
+const BIZ_SLOTS = { '1': 15, '2': 6 };
+const BIZ_PHOTO_MAX = 3 * 1024 * 1024;
+const BIZ_SHEETS = {
+  BizProjects: ['id', 'name', 'type', 'plant', 'slot', 'shipMode', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'],
+  BizIssues: ['id', 'src', 'srcNo', 'tab', 'date', 'project', 'type', 'content', 'cause', 'blame', 'owner', 'srcAction', 'due', 'doneAt', 'status', 'deleted', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'],
+  BizActions: ['id', 'issueId', 'at', 'by', 'text', 'status'],
+  BizPhotos: ['id', 'issueId', 'actionId', 'fileId', 'name', 'size', 'thumb', 'at', 'by'],
+  BizHistory: ['at', 'by', 'action', 'detail'],
+};
+// source sheets (newest year tab is picked automatically); fields located by header text
+const BIZ_SRC = [
+  { key: 'io', label: '수입/공정', re: /^수입\/공정 부적합 \((\d{4})\)$/ },
+  { key: 'qa', label: '품질검수(제조)', re: /^품질검수\(제조\) 부적합 \((\d{4})\)$/ },
+];
+
+// ---------- DB ----------
+let BIZ_DB_ = null;
+function bizDb_() {
+  if (BIZ_DB_) return BIZ_DB_;
+  const props = PropertiesService.getScriptProperties();
+  const id = props.getProperty('BIZ_DB_ID');
+  if (id) { try { BIZ_DB_ = SpreadsheetApp.openById(id); return BIZ_DB_; } catch (e) { /* recreate */ } }
+  BIZ_DB_ = SpreadsheetApp.create('비즈타워 이슈현황 DB');
+  props.setProperty('BIZ_DB_ID', BIZ_DB_.getId());
+  Object.keys(BIZ_SHEETS).forEach(n => bizSheet_(n));
+  const def = BIZ_DB_.getSheetByName('Sheet1') || BIZ_DB_.getSheetByName('시트1');
+  if (def && BIZ_DB_.getSheets().length > 1) BIZ_DB_.deleteSheet(def);
+  return BIZ_DB_;
+}
+function bizSheet_(name) {
+  const ss = bizDb_();
+  let sh = ss.getSheetByName(name);
+  if (!sh) {
+    sh = ss.insertSheet(name);
+    const h = BIZ_SHEETS[name];
+    sh.getRange(1, 1, 1, h.length).setValues([h]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+    sh.getRange(1, 1, sh.getMaxRows(), h.length).setNumberFormat('@');
+  }
+  return sh;
+}
+function bizRead_(name) {
+  const vals = bizSheet_(name).getDataRange().getValues();
+  const head = vals.shift() || [];
+  return vals.map((r, i) => { const o = { _row: i + 2 }; head.forEach((h, j) => { o[h] = r[j] instanceof Date ? fmtDate_(r[j]) : String(r[j] === null || r[j] === undefined ? '' : r[j]); }); return o; });
+}
+function bizStr_(arr) { return arr.map(v => (v === null || v === undefined) ? '' : String(v)); }
+function bizAppend_(name, rows) {
+  if (!rows.length) return;
+  const sh = bizSheet_(name);
+  sh.getRange(sh.getLastRow() + 1, 1, rows.length, rows[0].length).setNumberFormat('@').setValues(rows.map(bizStr_));
+}
+function bizSetRow_(name, row, obj) {
+  const h = BIZ_SHEETS[name];
+  bizSheet_(name).getRange(row, 1, 1, h.length).setNumberFormat('@').setValues([bizStr_(h.map(k => obj[k]))]);
+}
+function bizId_(p) { return p + Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyMMddHHmmss') + Math.floor(Math.random() * 900 + 100); }
+function bizHist_(by, action, detail) { bizAppend_('BizHistory', [[now_(), by || '', action, detail || '']]); }
+const bizNorm_ = (v) => String(v || '').replace(/\s+/g, '').toUpperCase();
+function bizToday_() { return Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd'); }
+
+// ---------- reference: 성남 projects (BACKLOG SYSTEM) ----------
+function bizRefRows_(refresh) {
+  const cache = CacheService.getScriptCache();
+  if (!refresh) { const hit = cache.get('BIZ_ref1'); if (hit) return JSON.parse(hit); }
+  const ref = SpreadsheetApp.openById(REF_SPREADSHEET_ID);
+  const sh = ref.getSheetByName(REF_SHEET_NAME) || ref.getSheets().find(s => s.getSheetId() === REF_SHEET_GID);
+  if (!sh) throw new Error('참조 시트(' + REF_SHEET_NAME + ')를 찾을 수 없습니다.');
+  const vals = sh.getDataRange().getDisplayValues();
+  const norm = v => String(v || '').replace(/\s+/g, ' ').trim().toUpperCase();
+  let hr = -1, c = {};
+  for (let i = 0; i < Math.min(10, vals.length) && hr < 0; i++) {
+    const row = vals[i].map(norm);
+    const k = { name: row.indexOf('PROJECT NO.'), type: row.indexOf('TYPE'), ship: row.indexOf('FACTORY OUT DATE'), site: row.indexOf('사업장') };
+    if (k.name >= 0 && k.site >= 0) { hr = i; c = k; }
+  }
+  if (hr < 0) throw new Error('참조 시트에서 "PROJECT NO." / "사업장" 헤더를 찾을 수 없습니다.');
+  const seen = {}, rows = [];
+  vals.slice(hr + 1).forEach(r => {
+    const name = String(r[c.name] || '').trim();
+    if (!name || seen[name] || String(r[c.site] || '').indexOf(BIZ_SITE_TEXT) < 0) return;
+    seen[name] = 1;
+    rows.push({ name: name, type: c.type >= 0 ? String(r[c.type] || '').trim() : '', ship: c.ship >= 0 ? bizDate_(r[c.ship]) : '' });
+  });
+  try { cache.put('BIZ_ref1', JSON.stringify(rows), 600); } catch (_) { /* too large */ }
+  return rows;
+}
+// '2026-09-16', '26-09-16', '2026. 9. 16', '09/16' -> 'yyyy-MM-dd' (year fallback = given year)
+function bizDate_(v, year) {
+  const s = String(v || '').trim(); if (!s) return '';
+  let m = s.match(/^(\d{2,4})[-./\s]+(\d{1,2})[-./\s]+(\d{1,2})/);
+  if (m) { const y = m[1].length === 2 ? '20' + m[1] : m[1]; return y + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[3]).slice(-2); }
+  m = s.match(/^(\d{1,2})\s*[/.\-월]\s*(\d{1,2})/);
+  if (m && year) return year + '-' + ('0' + m[1]).slice(-2) + '-' + ('0' + m[2]).slice(-2);
+  return '';
+}
+
+// ---------- dropdowns: 참조(YYYY) AE 6.1 대분류 / 6.3 귀책 (대분류 -> 세부귀책) ----------
+function bizLists_(refresh) {
+  const cache = CacheService.getScriptCache();
+  if (!refresh) { const hit = cache.get('BIZ_lists1'); if (hit) return JSON.parse(hit); }
+  const ss = SpreadsheetApp.openById(NCR_SPREADSHEET_ID);
+  const sh = bizNewest_(ss, /^참조\((\d{4})\)$/);
+  const out = { causes: [], blames: {} };
+  if (!sh) return out;
+  const last = sh.getLastRow(); if (last < 2) return out;
+  const v = sh.getRange(1, 31, last, 2).getDisplayValues(); // AE:AF
+  let mode = '';
+  v.forEach(r => {
+    const a = String(r[0] || '').trim(), b = String(r[1] || '').trim();
+    if (/^6\.1/.test(a)) { mode = 'c'; return; }
+    if (/^6\.3/.test(a)) { mode = 'b'; return; }
+    if (/^6\.\d/.test(a)) { mode = ''; return; }
+    if (!a || a === '대분류') return;
+    if (mode === 'c' && out.causes.indexOf(a) < 0) out.causes.push(a);
+    if (mode === 'b' && b) { (out.blames[a] = out.blames[a] || []); if (out.blames[a].indexOf(b) < 0) out.blames[a].push(b); }
+  });
+  try { cache.put('BIZ_lists1', JSON.stringify(out), 21600); } catch (_) { /* ignore */ }
+  return out;
+}
+function bizNewest_(ss, re) {
+  let best = null, by = 0;
+  ss.getSheets().forEach(s => { const m = s.getName().match(re); if (m && Number(m[1]) > by) { by = Number(m[1]); best = s; } });
+  return best;
+}
+
+// ---------- HTTP ----------
+function bizGet_(p) {
+  switch (p.action) {
+    case 'refRows': return { ok: true, rows: bizRefRows_(p.refresh === '1') };
+    case 'photos': return { ok: true, photos: bizRead_('BizPhotos').filter(r => r.issueId === String(p.issueId)).map(r => ({ id: r.id, actionId: r.actionId, name: r.name, thumb: r.thumb, at: r.at, by: r.by })) };
+    case 'photo': {
+      const r = bizRead_('BizPhotos').filter(x => x.id === String(p.id))[0];
+      if (!r || !r.fileId) throw new Error('사진을 찾을 수 없습니다.');
+      const blob = DriveApp.getFileById(r.fileId).getBlob();
+      return { ok: true, name: r.name, mime: blob.getContentType(), data: Utilities.base64Encode(blob.getBytes()) };
+    }
+    default: return Object.assign({ ok: true }, bizBoot_());
+  }
+}
+function bizPost_(b, lock) {
+  const k = PropertiesService.getScriptProperties().getProperty('WRITE_KEY');
+  if (k && b.key !== k) throw new Error('비밀번호가 올바르지 않습니다.');
+  if (b.action === 'checkKey') return { ok: true };
+  lock.waitLock(20000);
+  let r;
+  switch (b.action) {
+    case 'assign': r = bizAssign_(b); break;
+    case 'unassign': r = bizUnassign_(b); break;
+    case 'setShip': r = bizSetShip_(b); break;
+    case 'moveSlot': r = bizMoveSlot_(b); break;
+    case 'saveIssue': r = bizSaveIssue_(b); break;
+    case 'deleteIssue': r = bizDeleteIssue_(b); break;
+    case 'addAction': r = bizAddAction_(b); break;
+    case 'deleteAction': r = bizDeleteAction_(b); break;
+    case 'sync': bizSync_(b); r = bizBoot_(); break;
+    default: throw new Error('Unknown action');
+  }
+  return Object.assign({ ok: true }, r);
+}
+
+function bizBoot_() {
+  const refs = bizRefRows_(false);
+  const refMap = {}; refs.forEach(r => { refMap[r.name] = r; });
+  const today = bizToday_();
+  const projects = bizRead_('BizProjects').filter(p => p.plant).map(p => {
+    const ref = refMap[p.name] || {};
+    const autoShip = !!(ref.ship && ref.ship < today);
+    return { id: p.id, name: p.name, type: ref.type || p.type, ship: ref.ship || '', plant: p.plant, slot: p.slot ? Number(p.slot) : null, shipMode: p.shipMode, shipped: p.shipMode === 'ship' || (p.shipMode !== 'active' && autoShip), autoShip: autoShip };
+  });
+  const photos = {}; bizRead_('BizPhotos').forEach(r => { const key = r.actionId || ('i:' + r.issueId); photos[key] = (photos[key] || 0) + 1; photos['n:' + r.issueId] = (photos['n:' + r.issueId] || 0) + 1; });
+  const issues = bizRead_('BizIssues').filter(i => !i.deleted).map(i => { delete i._row; delete i.deleted; i.photos = photos['n:' + i.id] || 0; return i; });
+  const live = {}; issues.forEach(i => { live[i.id] = 1; });
+  const actions = bizRead_('BizActions').filter(a => live[a.issueId]).map(a => { delete a._row; a.photos = photos[a.id] || 0; return a; });
+  let users = [];
+  try { const id = PropertiesService.getScriptProperties().getProperty('DB_ID'); const ush = id && SpreadsheetApp.openById(id).getSheetByName('Users'); if (ush) users = ush.getDataRange().getValues().slice(1).map(r => String(r[0] || '').trim()).filter(Boolean); } catch (_) { /* optional */ }
+  let lists = { causes: [], blames: {} }; try { lists = bizLists_(false); } catch (_) { /* optional */ }
+  const props = PropertiesService.getScriptProperties();
+  return { projects: projects, issues: issues, actions: actions, refs: refs, lists: lists, users: users, slots: BIZ_SLOTS, statuses: BIZ_STATUSES,
+    keyRequired: !!props.getProperty('WRITE_KEY'), syncedAt: props.getProperty('BIZ_SYNCED_AT') || '', today: today, serverTime: now_() };
+}
+
+// ---------- projects ----------
+function bizAssign_(b) {
+  const name = String(b.name || '').trim(); const plant = String(b.plant || '');
+  if (!name) throw new Error('프로젝트를 선택하세요.');
+  if (!BIZ_TABS[plant] || plant === 'in') throw new Error('공장을 선택하세요.');
+  const ref = bizRefRows_(false).filter(r => r.name === name)[0];
+  const all = bizRead_('BizProjects');
+  let slot = '';
+  if (BIZ_SLOTS[plant]) {
+    slot = Number(b.slot) || 0;
+    if (!slot) { const used = {}; all.forEach(p => { if (p.plant === plant && p.slot) used[p.slot] = 1; }); for (let s = 1; s <= BIZ_SLOTS[plant]; s++) if (!used[s]) { slot = s; break; } }
+    if (!slot || slot > BIZ_SLOTS[plant]) throw new Error(BIZ_TABS[plant] + '에 빈 칸이 없습니다.');
+    const occ = all.filter(p => p.plant === plant && Number(p.slot) === slot && p.name !== name)[0];
+    if (occ) { if (!b.force) throw new Error(BIZ_TABS[plant] + ' ' + slot + '번에 이미 "' + occ.name + '"이(가) 있습니다.'); occ.plant = ''; occ.slot = ''; occ.updatedAt = now_(); occ.updatedBy = b.user || ''; bizSetRow_('BizProjects', occ._row, occ); }
+  }
+  const t = now_();
+  const ex = all.filter(p => p.name === name)[0];
+  if (ex) { ex.plant = plant; ex.slot = slot; ex.type = ref ? ref.type : ex.type; ex.updatedAt = t; ex.updatedBy = b.user || ''; bizSetRow_('BizProjects', ex._row, ex); }
+  else bizAppend_('BizProjects', [BIZ_SHEETS.BizProjects.map(k => ({ id: bizId_('BP'), name: name, type: ref ? ref.type : '', plant: plant, slot: slot, shipMode: '', createdAt: t, createdBy: b.user || '', updatedAt: t, updatedBy: b.user || '' })[k])]);
+  bizHist_(b.user, 'assign', name + ' → ' + BIZ_TABS[plant] + (slot ? ' ' + slot + '번' : ''));
+  if (BIZ_SLOTS[plant]) { try { bizSync_({ user: 'auto', auto: true, only: name }); } catch (e) { console.error('biz sync after assign: ' + e); } }
+  return bizBoot_();
+}
+function bizUnassign_(b) {
+  const p = bizRead_('BizProjects').filter(x => x.id === String(b.id))[0];
+  if (!p) throw new Error('프로젝트를 찾을 수 없습니다.');
+  const was = BIZ_TABS[p.plant] + (p.slot ? ' ' + p.slot + '번' : '');
+  p.plant = ''; p.slot = ''; p.updatedAt = now_(); p.updatedBy = b.user || '';
+  bizSetRow_('BizProjects', p._row, p);
+  bizHist_(b.user, 'unassign', p.name + ' (' + was + ' 해제)');
+  return bizBoot_();
+}
+function bizMoveSlot_(b) {
+  const all = bizRead_('BizProjects');
+  const p = all.filter(x => x.id === String(b.id))[0];
+  if (!p || !BIZ_SLOTS[p.plant]) throw new Error('프로젝트를 찾을 수 없습니다.');
+  const to = Number(b.slot); if (!to || to > BIZ_SLOTS[p.plant]) throw new Error('칸 번호가 올바르지 않습니다.');
+  const occ = all.filter(x => x.plant === p.plant && Number(x.slot) === to && x.id !== p.id)[0];
+  if (occ) { occ.slot = p.slot; bizSetRow_('BizProjects', occ._row, occ); }
+  p.slot = to; p.updatedAt = now_(); p.updatedBy = b.user || '';
+  bizSetRow_('BizProjects', p._row, p);
+  bizHist_(b.user, 'move', p.name + ' → ' + BIZ_TABS[p.plant] + ' ' + to + '번' + (occ ? ' (' + occ.name + '와 교체)' : ''));
+  return bizBoot_();
+}
+function bizSetShip_(b) {
+  const p = bizRead_('BizProjects').filter(x => x.id === String(b.id))[0];
+  if (!p) throw new Error('프로젝트를 찾을 수 없습니다.');
+  p.shipMode = ['ship', 'active'].indexOf(b.mode) >= 0 ? b.mode : ''; p.updatedAt = now_(); p.updatedBy = b.user || '';
+  bizSetRow_('BizProjects', p._row, p);
+  bizHist_(b.user, 'ship', p.name + ' 출하 표시: ' + ({ ship: '수동 출하', active: '진행으로 유지' }[p.shipMode] || '자동(출하일 기준)'));
+  return bizBoot_();
+}
+
+// ---------- issues ----------
+function bizSaveIssue_(b) {
+  const f = b.issue || {};
+  const t = now_();
+  const status = BIZ_STATUSES.indexOf(f.status) >= 0 ? f.status : '';
+  if (f.id) {
+    const cur = bizRead_('BizIssues').filter(x => x.id === String(f.id))[0];
+    if (!cur || cur.deleted) throw new Error('이슈를 찾을 수 없습니다.');
+    const manual = cur.src === 'manual';
+    const keys = manual ? ['date', 'project', 'type', 'content', 'cause', 'blame', 'owner', 'due', 'doneAt'] : ['due', 'doneAt', 'owner'];
+    keys.forEach(k => { if (f[k] !== undefined) cur[k] = String(f[k]).trim(); });
+    if (manual && f.tab && BIZ_TABS[f.tab]) cur.tab = f.tab;
+    const prev = cur.status;
+    if (status) cur.status = status;
+    if (cur.status === '완료' && !cur.doneAt) cur.doneAt = bizToday_();
+    if (cur.status !== '완료' && prev === '완료' && f.doneAt === undefined) cur.doneAt = '';
+    cur.updatedAt = t; cur.updatedBy = b.user || '';
+    bizSetRow_('BizIssues', cur._row, cur);
+    if (status && status !== prev) bizAppend_('BizActions', [[bizId_('BA'), cur.id, t, b.user || '', '상태 변경: ' + prev + ' → ' + status, status]]);
+    bizHist_(b.user, 'issue', '수정 · ' + cur.project + ' · ' + cur.content.slice(0, 40));
+    return bizBoot_();
+  }
+  const tab = String(f.tab || '');
+  if (!BIZ_TABS[tab]) throw new Error('구분(공장/수입검사)을 선택하세요.');
+  if (!String(f.project || '').trim()) throw new Error('프로젝트를 입력하세요.');
+  if (!String(f.content || '').trim()) throw new Error('이슈 내용을 입력하세요.');
+  const id = bizId_('BI');
+  const st = status || '미조치';
+  const o = { id: id, src: 'manual', srcNo: '', tab: tab, date: f.date || bizToday_(), project: String(f.project).trim(), type: String(f.type || '').trim(), content: String(f.content).trim(),
+    cause: f.cause || '', blame: f.blame || '', owner: f.owner || '', srcAction: '', due: f.due || '', doneAt: st === '완료' ? bizToday_() : '', status: st, deleted: '', createdAt: t, createdBy: b.user || '', updatedAt: t, updatedBy: b.user || '' };
+  bizAppend_('BizIssues', [BIZ_SHEETS.BizIssues.map(k => o[k])]);
+  const aid = bizId_('BA');
+  bizAppend_('BizActions', [[aid, id, t, b.user || '', '이슈 등록 (' + BIZ_TABS[tab] + ')', st]]);
+  if (Array.isArray(b.photos) && b.photos.length) bizSavePhotos_(id, aid, b.photos, b.user);
+  bizHist_(b.user, 'issue', '등록 · ' + BIZ_TABS[tab] + ' · ' + o.project + ' · ' + o.content.slice(0, 40));
+  return Object.assign(bizBoot_(), { newId: id });
+}
+function bizDeleteIssue_(b) {
+  const cur = bizRead_('BizIssues').filter(x => x.id === String(b.id))[0];
+  if (!cur) throw new Error('이슈를 찾을 수 없습니다.');
+  cur.deleted = 'user'; cur.updatedAt = now_(); cur.updatedBy = b.user || ''; // kept (hidden) so the next sync does not bring it back
+  bizSetRow_('BizIssues', cur._row, cur);
+  bizHist_(b.user, 'delete', cur.project + ' · ' + cur.content.slice(0, 40) + (cur.src !== 'manual' ? ' (연동 ' + cur.src + ' NO.' + cur.srcNo + ' 숨김)' : ''));
+  return bizBoot_();
+}
+function bizAddAction_(b) {
+  const cur = bizRead_('BizIssues').filter(x => x.id === String(b.issueId))[0];
+  if (!cur || cur.deleted) throw new Error('이슈를 찾을 수 없습니다.');
+  const text = String(b.text || '').trim();
+  const photos = Array.isArray(b.photos) ? b.photos : [];
+  const status = BIZ_STATUSES.indexOf(b.status) >= 0 ? b.status : '';
+  if (!text && !photos.length && !status) throw new Error('조치 내용이나 사진을 입력하세요.');
+  const t = now_(); const id = bizId_('BA');
+  const prev = cur.status;
+  let note = text;
+  if (status && status !== prev) {
+    cur.status = status;
+    if (status === '완료' && !cur.doneAt) cur.doneAt = bizToday_();
+    if (status !== '완료' && prev === '완료') cur.doneAt = '';
+    note = (note ? note + '\n' : '') + '상태 변경: ' + prev + ' → ' + status;
+  }
+  cur.updatedAt = t; cur.updatedBy = b.user || '';
+  bizSetRow_('BizIssues', cur._row, cur);
+  bizAppend_('BizActions', [[id, cur.id, t, b.user || '', note, status || '']]);
+  if (photos.length) bizSavePhotos_(cur.id, id, photos, b.user);
+  bizHist_(b.user, 'action', cur.project + ' · ' + (note || '사진').slice(0, 50) + (photos.length ? ' · 사진 ' + photos.length : ''));
+  return bizBoot_();
+}
+function bizDeleteAction_(b) {
+  const sh = bizSheet_('BizActions');
+  const a = bizRead_('BizActions').filter(x => x.id === String(b.id))[0];
+  if (!a) throw new Error('기록을 찾을 수 없습니다.');
+  const ps = bizRead_('BizPhotos').filter(p => p.actionId === a.id);
+  ps.sort((x, y) => y._row - x._row).forEach(p => { try { DriveApp.getFileById(p.fileId).setTrashed(true); } catch (_) { /* gone */ } bizSheet_('BizPhotos').deleteRow(p._row); });
+  sh.deleteRow(a._row);
+  bizHist_(b.user, 'action', '기록 삭제 · ' + a.text.slice(0, 40));
+  return bizBoot_();
+}
+function bizPhotoFolder_() {
+  const props = PropertiesService.getScriptProperties();
+  const id = props.getProperty('BIZ_PHOTO_FOLDER_ID');
+  if (id) { try { return DriveApp.getFolderById(id); } catch (_) { /* recreate */ } }
+  const f = DriveApp.createFolder('비즈타워 이슈 사진');
+  props.setProperty('BIZ_PHOTO_FOLDER_ID', f.getId());
+  return f;
+}
+// photos: [{ data (base64 jpeg/png), name, thumb (small data URL) }] — resized in the browser before upload
+function bizSavePhotos_(issueId, actionId, photos, user) {
+  const folder = bizPhotoFolder_(); const t = now_(); const rows = [];
+  photos.slice(0, 10).forEach((p, i) => {
+    const m = String(p.data || '').match(/^data:(image\/[a-z+]+);base64,(.*)$/);
+    const mime = m ? m[1] : 'image/jpeg';
+    const bytes = Utilities.base64Decode(m ? m[2] : String(p.data || ''));
+    if (!bytes.length) return;
+    if (bytes.length > BIZ_PHOTO_MAX) throw new Error('사진은 한 장당 3MB 이하만 올릴 수 있습니다.');
+    const name = String(p.name || ('photo_' + (i + 1))).replace(/[\\\/:*?"<>|]/g, '_').slice(0, 80);
+    const file = folder.createFile(Utilities.newBlob(bytes, mime, name));
+    rows.push([bizId_('PH') + i, issueId, actionId || '', file.getId(), name, String(bytes.length), String(p.thumb || '').slice(0, 45000), t, user || '']);
+  });
+  bizAppend_('BizPhotos', rows);
+}
+
+// ---------- sync (sheet -> web, projects placed in 1·2공장 only) ----------
+function bizReadSrc_(ss, src) {
+  const sh = bizNewest_(ss, src.re); if (!sh) return [];
+  const year = sh.getName().match(src.re)[1];
+  const vals = sh.getDataRange().getDisplayValues();
+  let hr = -1;
+  for (let i = 0; i < Math.min(vals.length, 12); i++) {
+    const row = vals[i].map(bizNorm_);
+    if (row.some(h => h.indexOf('발주프로젝트') >= 0) && row.some(h => h === 'NO.' || h === 'NO')) { hr = i; break; }
+  }
+  if (hr < 0) throw new Error(src.label + ' 시트에서 헤더 행을 찾을 수 없습니다.');
+  const head = vals[hr].map(bizNorm_);
+  const find = (exact, part) => { let k = exact ? head.indexOf(exact) : -1; if (k < 0 && part) k = head.findIndex(h => h.indexOf(part) >= 0); return k; };
+  const col = {
+    no: find('NO.', '') >= 0 ? find('NO.', '') : find('NO', ''), date: find('', '발생일'), project: find('', '발주프로젝트'), type: find('TYPE', 'TYPE'),
+    cause: find('', '불량(대분류)'), blame: find('', '귀책'), owner: find('담당자', ''), content: find('', '불량내용'), action: find('조치사항', '조치사항'),
+  };
+  return vals.slice(hr + 1).map(r => {
+    const g = k => (col[k] >= 0 ? String(r[col[k]] || '').trim() : '');
+    return { no: g('no'), date: bizDate_(g('date'), year), project: g('project'), type: g('type'), cause: g('cause'), blame: g('blame'), owner: g('owner'), content: g('content'), action: g('action') };
+  }).filter(o => o.no && o.project);
+}
+function bizSync_(b) {
+  const placed = {};
+  bizRead_('BizProjects').forEach(p => { if (BIZ_SLOTS[p.plant] && (!b.only || p.name === b.only)) placed[bizNorm_(p.name)] = p; });
+  const ss = SpreadsheetApp.openById(NCR_SPREADSHEET_ID);
+  const cur = {}; bizRead_('BizIssues').forEach(i => { if (i.src !== 'manual') cur[i.src + '|' + i.srcNo] = i; });
+  const t = now_(); const add = [], acts = []; let changed = 0, hidden = 0;
+  const F = ['date', 'project', 'type', 'content', 'cause', 'blame', 'owner', 'srcAction'];
+  BIZ_SRC.forEach(src => {
+    bizReadSrc_(ss, src).forEach(o => {
+      const p = placed[bizNorm_(o.project)];
+      const ex = cur[src.key + '|' + o.no];
+      const skip = BIZ_SKIP_ACTIONS.indexOf(o.action.replace(/\s+/g, '')) >= 0;
+      if (ex) {
+        if (ex.deleted === 'user') return;
+        if (skip) { if (!ex.deleted) { ex.deleted = 'auto'; ex.updatedAt = t; bizSetRow_('BizIssues', ex._row, ex); hidden++; } return; }
+        const nv = { date: o.date, project: o.project, type: o.type, content: o.content, cause: o.cause, blame: o.blame, owner: o.owner, srcAction: o.action };
+        const wasAuto = ex.deleted === 'auto';
+        if (!wasAuto && F.every(k => ex[k] === nv[k])) return;
+        F.forEach(k => { ex[k] = nv[k]; }); if (wasAuto) ex.deleted = ''; ex.updatedAt = t;
+        bizSetRow_('BizIssues', ex._row, ex); changed++;
+        return;
+      }
+      if (!p || skip) return;
+      const id = bizId_('BI') + add.length;
+      add.push(BIZ_SHEETS.BizIssues.map(k => ({ id: id, src: src.key, srcNo: o.no, tab: p.plant, date: o.date, project: o.project, type: o.type, content: o.content, cause: o.cause, blame: o.blame, owner: o.owner,
+        srcAction: o.action, due: '', doneAt: '', status: '미조치', deleted: '', createdAt: t, createdBy: 'auto', updatedAt: '', updatedBy: '' })[k]));
+      acts.push([bizId_('BA') + acts.length, id, t, '자동 연동', src.label + ' 부적합 관리대장 NO.' + o.no + ' 등록' + (o.action ? ' (조치사항: ' + o.action + ')' : ''), '미조치']);
+    });
+  });
+  bizAppend_('BizIssues', add); bizAppend_('BizActions', acts);
+  PropertiesService.getScriptProperties().setProperty('BIZ_SYNCED_AT', t);
+  if (!b.auto || add.length || changed || hidden) bizHist_(b.user || 'auto', 'sync', (b.auto ? '자동 · ' : '') + '신규 ' + add.length + ' / 변경 ' + changed + ' / 숨김 ' + hidden);
+  return { added: add.length, changed: changed, hidden: hidden };
+}
+function bizAutoSync_() {
+  if (!PropertiesService.getScriptProperties().getProperty('BIZ_DB_ID')) return; // 비즈타워 not used yet
+  bizSync_({ user: 'auto', auto: true });
+}
