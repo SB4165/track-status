@@ -1,0 +1,43 @@
+/* ===== v2: full width, cards fill the window, header like the 트랙 site, capture view ===== */
+.biz .wrap { max-width: none; padding-left: clamp(12px, 1.6vw, 28px); padding-right: clamp(12px, 1.6vw, 28px); }
+.biz .topbar-inner { max-width: none; }
+.bz-vh { display: flex; justify-content: flex-end; margin-bottom: 10px; }
+.bz-capb svg { width: 16px; height: 16px; }
+.bz-q { color: var(--accent); font-weight: 700; } .bz-q .spin { display: inline-block; width: 10px; height: 10px; margin-right: 5px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: bzspin .8s linear infinite; vertical-align: -1px; }
+@keyframes bzspin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .bz-q .spin { animation: none; } }
+/* cards: fixed columns per plant, height from fitCards (--ch) */
+.bz-cards { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; }
+.bz-cards.g2 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@media (min-width: 1500px) { .bz-cards.g2 { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
+.bz-cards .bz-card { min-height: var(--ch, 190px); padding: 14px 16px; gap: 10px; }
+.bz-card.warn { padding: 13px 15px; box-shadow: 0 0 0 3px color-mix(in srgb, var(--delay) 16%, transparent), var(--shadow); }
+.bz-card .no { min-width: 30px; height: 30px; font-size: 14px; border-radius: 8px; }
+.bz-card .nm b { font-size: 17px; letter-spacing: -.01em; } .bz-card .nm small { font-size: 12.5px; }
+.bz-card .hd .cnt { margin-left: auto; min-width: 34px; height: 34px; padding: 0 8px; border-radius: 17px; display: inline-grid; place-items: center; font-size: 18px; font-weight: 800; background: var(--todo-bg); color: var(--todo); flex: none; }
+.bz-card .hd .cnt.red { background: var(--delay); color: #fff; }
+.bz-card .pill { height: 24px; font-size: 13px; }
+.bz-card .lines { display: flex; flex-direction: column; gap: 4px; min-height: 0; overflow: hidden; }
+.bz-card .iss { font-size: 13.5px; -webkit-line-clamp: 2; color: var(--text); } .bz-card .iss b { color: var(--text-2); font-weight: 700; } .bz-card .iss.dl b { color: var(--delay); }
+.bz-card .ok { font-size: 13.5px; }
+.bz-card.empty { font-size: 14px; }
+.bz-stats .stat .v { font-size: 28px; } .bz-stats .stat .k { font-size: 13px; }
+/* users */
+.bz-ulist { display: flex; flex-direction: column; gap: 6px; margin: 12px 0; max-height: 46vh; overflow: auto; }
+.bz-u { display: flex; gap: 6px; } .bz-u .pick { flex: 1; text-align: left; height: 40px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); font: inherit; font-size: 14px; font-weight: 600; padding: 0 12px; cursor: pointer; color: var(--text); }
+.bz-u.on .pick { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.bz-u .ib { width: 40px; height: 40px; }
+.bz-in { flex: 1; height: 40px; border: 1px solid var(--line-strong); border-radius: 8px; padding: 0 10px; font: inherit; font-size: 14px; background: var(--surface); color: var(--text); min-width: 0; }
+.bz-capc { display: grid; gap: 8px; margin: 12px 0; } .bz-capc .btn { justify-content: flex-start; height: 44px; }
+/* capture view (drawn off screen, 1600px wide) */
+#capHost { position: fixed; left: -20000px; top: 0; pointer-events: none; }
+.cap { width: 1600px; box-sizing: border-box; padding: 28px 32px 32px; background: var(--bg, #f4f5f7); color: var(--text); font-family: 'Pretendard Variable', Pretendard, 'Malgun Gothic', sans-serif; }
+.cap .cap-h { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 18px; } .cap .cap-h b { font-size: 28px; font-weight: 800; letter-spacing: -.02em; } .cap .cap-h span { font-size: 15px; color: var(--text-2); }
+.cap .bz-cards { gap: 16px; } .cap .bz-cards .bz-card { min-height: 210px; } .cap .bz-cards.g2 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.cap .bz-card .iss { -webkit-line-clamp: 3; }
+.cap .cap-sub { font-size: 18px; margin: 18px 0 10px; }
+.cap-t { width: 100%; border-collapse: separate; border-spacing: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; font-size: 14px; }
+.cap-t th { background: var(--surface-2); color: var(--text-2); text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.cap-t td { padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; } .cap-t tbody tr:last-child td { border-bottom: 0; } .cap-t td small { display: block; font-size: 12px; color: var(--text-2); }
+@media (max-width: 1100px) { .bz-cards, .bz-cards.g2 { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 760px) { .bz-cards, .bz-cards.g2 { grid-template-columns: 1fr; } .bz-cards .bz-card { min-height: 0; } .bz-vh { justify-content: stretch; } .bz-vh .btn { width: 100%; justify-content: center; } }

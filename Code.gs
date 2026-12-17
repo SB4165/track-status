@@ -236,6 +236,7 @@ function getDb_() {
 function doGet(e) {
   const p = (e && e.parameter) || {};
   try {
+    if (p.ws === 'biz') return json_(bizGet_(p)); // 비즈타워: Biz.gs
     useWs_(p.ws);
     migrate_();
     switch (p.action) {
@@ -258,6 +259,7 @@ function doPost(e) {
   try { body = JSON.parse(e.postData.contents || '{}'); } catch (_) { body = {}; }
   const lock = LockService.getScriptLock();
   try {
+    if (body.ws === 'biz') return json_(bizPost_(body, lock)); // 비즈타워: Biz.gs (WRITE_KEY)
     useWs_(body.ws);
     migrate_();
     if (/^admin/.test(String(body.action || ''))) return json_(Object.assign({ ok: true }, admin_(body, lock)));
@@ -1292,6 +1294,7 @@ function autoSyncNcr() {
       if (ws === 'dev' && !PropertiesService.getScriptProperties().getProperty('DEV_DB_ID')) return; // 개발 DB not created yet
       try { migrate_(); syncNcr_({ user: 'auto', auto: true }); } catch (e) { console.error('autoSyncNcr ' + ws + ': ' + e); }
     });
+    try { bizAutoSync_(); } catch (e) { console.error('autoSyncNcr biz: ' + e); } // 비즈타워 이슈 (Biz.gs)
   } finally { lock.releaseLock(); }
 }
 function scheduleNextNcr_() {
