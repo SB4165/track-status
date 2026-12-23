@@ -83,3 +83,8 @@ Apps Script > 프로젝트 설정 > 스크립트 속성에 WRITE_KEY(값 = 비�
 
 ## 추후 자동화
 4)~10), 14), 15) 공정의 NAS 파일 업로드 확인은 Steps.fileCount, Steps.fileCheckedAt 열에 사내 PC 스크립트가 결과를 기록하는 방식으로 연동 예정입니다.
+
+## 저장 대기열 (v82, queue.js)
+- 저장은 화면에 먼저 반영하고 `{ action: 'batch', ops: [...] }`로 묶어 전송합니다. 보내지 못한 저장은 브라우저(localStorage)에 남아 자동 재시도됩니다 (비밀번호는 저장하지 않음).
+- 서버는 `opId`로 중복 전송을 한 번만 처리하고, `prev`(창을 열 때의 값)와 비교해 다른 사람이 먼저 고친 항목은 `CONFLICT`로 돌려줍니다.
+- 배포 순서: Apps Script(Code.gs, Biz.gs) 새 버전 → GitHub 화면 파일.
