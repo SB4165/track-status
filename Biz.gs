@@ -37,7 +37,7 @@ function bizDb_() {
   if (BIZ_DB_) return BIZ_DB_;
   const props = PropertiesService.getScriptProperties();
   const id = props.getProperty('BIZ_DB_ID');
-  if (id) { try { BIZ_DB_ = SpreadsheetApp.openById(id); return BIZ_DB_; } catch (e) { /* recreate */ } }
+  if (id) return (BIZ_DB_ = openDb_(id)); // never replaced by an empty DB (Code.gs)
   BIZ_DB_ = SpreadsheetApp.create('비즈타워 이슈현황 DB');
   props.setProperty('BIZ_DB_ID', BIZ_DB_.getId());
   Object.keys(BIZ_SHEETS).forEach(n => bizSheet_(n));
@@ -222,9 +222,18 @@ function bizGet_(p) {
 }
 function bizPost_(b, lock) {
   const k = PropertiesService.getScriptProperties().getProperty('WRITE_KEY');
-  if (k && b.key !== k) throw new Error('비밀번호가 올바르지 않습니다.');
+  const auth = o => { if (k && o.key !== k) throw new Error('비밀번호가 올바르지 않습니다.'); };
+  if (b.action === 'batch') return { ok: true, results: runOps_(b.ops, lock, o => { auth(o); return bizAct_(o); }) }; // save queue (queue.js)
+  auth(b);
   if (b.action === 'checkKey') return { ok: true };
-  lock.waitLock(20000);
+  if (b.action === 'sync') { const src = bizReadAll_(); lock_(lock); bizSync_({ user: b.user, src: src }); SpreadsheetApp.flush(); lock.releaseLock(); return Object.assign({ ok: true }, bizBoot_()); }
+  lock_(lock);
+  const r = bizAct_(b);
+  SpreadsheetApp.flush(); lock.releaseLock();
+  if (!b.v2) return Object.assign({ ok: true }, bizBoot_(), r || {}); // older page (v77) expects the full data
+  return Object.assign({ ok: true }, r || {}); // v2 page: small reply; it applies changes itself and reloads in the background
+}
+function bizAct_(b) {
   let r;
   switch (b.action) {
     case 'assign': r = bizAssign_(b); break;
@@ -237,11 +246,9 @@ function bizPost_(b, lock) {
     case 'deleteAction': r = bizDeleteAction_(b); break;
     case 'addUser': r = bizAddUser_(b); break;
     case 'removeUser': r = bizRemoveUser_(b); break;
-    case 'sync': bizSync_(b); r = bizBoot_(); break;
     default: throw new Error('Unknown action');
   }
-  if (!b.v2 && b.action !== 'sync') return Object.assign({ ok: true }, bizBoot_(), r || {}); // older page (v77) expects the full data
-  return Object.assign({ ok: true }, r || {}); // v2 page: small reply; it applies changes itself and reloads in the background
+  return r || {};
 }
 
 // ---------- users (비즈타워 own list; first use copies the 트랙 list once) ----------
@@ -301,7 +308,7 @@ function bizAssign_(b) {
     if (!slot) { const used = {}; all.forEach(p => { if (p.plant === plant && p.slot) used[p.slot] = 1; }); for (let s = 1; s <= BIZ_SLOTS[plant]; s++) if (!used[s]) { slot = s; break; } }
     if (!slot || slot > bizSlotMax_(plant)) throw new Error(BIZ_TABS[plant] + '에 빈 칸이 없습니다.');
     const occ = all.filter(p => p.plant === plant && Number(p.slot) === slot && p.name !== name)[0];
-    if (occ) { if (!b.force) throw new Error(BIZ_TABS[plant] + ' ' + bizSlotName_(plant, slot) + '에 이미 "' + occ.name + '"이(가) 있습니다.'); occ.plant = ''; occ.slot = ''; occ.updatedAt = now_(); occ.updatedBy = b.user || ''; bizSetRow_('BizProjects', occ._row, occ); }
+    if (occ) { if (!b.force || (b.occ !== undefined && b.occ !== occ.id)) throw new Error(BIZ_TABS[plant] + ' ' + bizSlotName_(plant, slot) + '에 이미 "' + occ.name + '"이(가) 있습니다.'); occ.plant = ''; occ.slot = ''; occ.updatedAt = now_(); occ.updatedBy = b.user || ''; bizSetRow_('BizProjects', occ._row, occ); }
   }
   const t = now_();
   const ex = all.filter(p => p.name === name)[0];
@@ -328,9 +335,10 @@ function bizSyncSoonRun() {
   const names = (props.getProperty('BIZ_SYNC_SOON') || '').split('\n').filter(String);
   props.deleteProperty('BIZ_SYNC_SOON');
   if (!names.length) return;
-  const lock = LockService.getScriptLock();
+  const lock = LockService.getScriptLock(); let src;
+  try { src = bizReadAll_(); } catch (e) { console.error('bizSyncSoonRun source: ' + e); return; } // the hourly sync picks them up
   if (!lock.tryLock(60000)) { names.forEach(n => bizSyncSoon_(n)); return; }
-  try { bizSync_({ user: 'auto', auto: true, only: names }); } catch (e) { console.error('bizSyncSoonRun: ' + e); } finally { lock.releaseLock(); }
+  try { bizSync_({ user: 'auto', auto: true, only: names, src: src }); SpreadsheetApp.flush(); } catch (e) { console.error('bizSyncSoonRun: ' + e); } finally { lock.releaseLock(); }
 }
 function bizUnassign_(b) {
   const p = bizRead_('BizProjects').filter(x => x.id === String(b.id))[0];
@@ -371,16 +379,22 @@ function bizSaveIssue_(b) {
     const cur = bizRead_('BizIssues').filter(x => x.id === String(f.id))[0];
     if (!cur || cur.deleted) throw new Error('이슈를 찾을 수 없습니다.');
     const manual = cur.src === 'manual';
+    if (b.prev) { // fields the user did not change keep the sheet value; a value changed by someone else is not overwritten
+      const L = { date: '발생일', project: '프로젝트', type: 'TYPE', content: '이슈 내용', cause: '원인', blame: '세부귀책', owner: '담당자', due: '조치 예정일', doneAt: '완료일', status: '상태' };
+      const set = merge3_(Object.assign({}, f, { force3: b.force3 }), b.prev, cur, L, who3_(cur));
+      Object.keys(L).forEach(k => { if (set[k] === undefined) delete f[k]; });
+    }
+    const st3 = BIZ_STATUSES.indexOf(f.status) >= 0 ? f.status : '';
     const keys = manual ? ['date', 'project', 'type', 'content', 'cause', 'blame', 'owner', 'due', 'doneAt'] : ['due', 'doneAt', 'owner'];
     keys.forEach(k => { if (f[k] !== undefined) cur[k] = String(f[k]).trim(); });
     if (manual && f.tab && BIZ_TABS[f.tab]) cur.tab = f.tab;
     const prev = cur.status;
-    if (status) cur.status = status;
+    if (st3) cur.status = st3;
     if (cur.status === '완료' && !cur.doneAt) cur.doneAt = bizToday_();
     if (cur.status !== '완료' && prev === '완료' && f.doneAt === undefined) cur.doneAt = '';
     cur.updatedAt = t; cur.updatedBy = b.user || '';
     bizSetRow_('BizIssues', cur._row, cur);
-    if (status && status !== prev) bizAppend_('BizActions', [[bizId_('BA'), cur.id, t, b.user || '', '상태 변경: ' + prev + ' → ' + status, status]]);
+    if (st3 && st3 !== prev) bizAppend_('BizActions', [[bizId_('BA'), cur.id, t, b.user || '', '상태 변경: ' + prev + ' → ' + st3, st3]]);
     bizHist_(b.user, 'issue', '수정 · ' + cur.project + ' · ' + cur.content.slice(0, 40));
     return {};
   }
@@ -389,13 +403,15 @@ function bizSaveIssue_(b) {
   if (!String(f.project || '').trim()) throw new Error('프로젝트를 입력하세요.');
   if (!String(f.content || '').trim()) throw new Error('이슈 내용을 입력하세요.');
   const id = bizCid_(f.cid, 'BI');
+  const has = f.cid ? bizRead_('BizIssues').some(x => x.id === id) : false; // sent twice: only the missing parts are written
   const st = status || '미조치';
   const o = { id: id, src: 'manual', srcNo: '', tab: tab, date: f.date || bizToday_(), project: String(f.project).trim(), type: String(f.type || '').trim(), content: String(f.content).trim(),
     cause: f.cause || '', blame: f.blame || '', owner: f.owner || '', srcAction: '', due: f.due || '', doneAt: st === '완료' ? bizToday_() : '', status: st, deleted: '', createdAt: t, createdBy: b.user || '', updatedAt: t, updatedBy: b.user || '' };
-  bizAppend_('BizIssues', [BIZ_SHEETS.BizIssues.map(k => o[k])]);
+  if (!has) bizAppend_('BizIssues', [BIZ_SHEETS.BizIssues.map(k => o[k])]);
   const aid = bizCid_(b.acid, 'BA');
-  bizAppend_('BizActions', [[aid, id, t, b.user || '', '이슈 등록 (' + BIZ_TABS[tab] + ')', st]]);
-  if (Array.isArray(b.photos) && b.photos.length) bizSavePhotos_(id, aid, b.photos, b.user);
+  if (!has || !bizRead_('BizActions').some(x => x.id === aid)) bizAppend_('BizActions', [[aid, id, t, b.user || '', '이슈 등록 (' + BIZ_TABS[tab] + ')', st]]);
+  if (Array.isArray(b.photos) && b.photos.length && !(has && bizHasPhotos_(aid))) bizSavePhotos_(id, aid, b.photos, b.user);
+  if (has) return { newId: id };
   bizHist_(b.user, 'issue', '등록 · ' + BIZ_TABS[tab] + ' · ' + o.project + ' · ' + o.content.slice(0, 40));
   return { newId: id };
 }
@@ -415,6 +431,7 @@ function bizAddAction_(b) {
   const status = BIZ_STATUSES.indexOf(b.status) >= 0 ? b.status : '';
   if (!text && !photos.length && !status) throw new Error('조치 내용이나 사진을 입력하세요.');
   const t = now_(); const id = bizCid_(b.cid, 'BA');
+  if (b.cid && bizRead_('BizActions').some(x => x.id === id)) { if (photos.length && !bizHasPhotos_(id)) bizSavePhotos_(cur.id, id, photos, b.user); return {}; } // sent twice
   const prev = cur.status;
   let note = text;
   if (status && status !== prev) {
@@ -433,13 +450,14 @@ function bizAddAction_(b) {
 function bizDeleteAction_(b) {
   const sh = bizSheet_('BizActions');
   const a = bizRead_('BizActions').filter(x => x.id === String(b.id))[0];
-  if (!a) throw new Error('기록을 찾을 수 없습니다.');
+  if (!a) return {}; // already deleted
   const ps = bizRead_('BizPhotos').filter(p => p.actionId === a.id);
   ps.sort((x, y) => y._row - x._row).forEach(p => { try { DriveApp.getFileById(p.fileId).setTrashed(true); } catch (_) { /* gone */ } bizSheet_('BizPhotos').deleteRow(p._row); });
   sh.deleteRow(a._row);
   bizHist_(b.user, 'action', '기록 삭제 · ' + a.text.slice(0, 40));
   return {};
 }
+function bizHasPhotos_(actionId) { const sh = bizSheet_('BizPhotos'); return sh.getLastRow() > 1 && sh.getRange(2, 3, sh.getLastRow() - 1, 1).getValues().some(r => String(r[0]) === actionId); }
 function bizPhotoFolder_() {
   const props = PropertiesService.getScriptProperties();
   const id = props.getProperty('BIZ_PHOTO_FOLDER_ID');
@@ -465,9 +483,18 @@ function bizSavePhotos_(issueId, actionId, photos, user) {
 }
 
 // ---------- sync (sheet -> web, projects placed in 1·2·3공장 only) ----------
-function bizReadSrc_(ss, src) {
-  const sh = bizNewest_(ss, src.re); if (!sh) return [];
-  const year = sh.getName().match(src.re)[1];
+// year tabs to read: the newest and the one before (so late changes to last year's rows still arrive), 2026 or later
+function bizYearTabs_(ss, re) {
+  const l = ss.getSheets().map(s => { const m = s.getName().match(re); return m ? { sh: s, y: Number(m[1]) } : null; }).filter(x => x && x.y >= 2026).sort((a, b) => a.y - b.y);
+  return l.slice(-2);
+}
+// slow part of the sync (관리대장 file): read without the script lock
+function bizReadAll_() {
+  const ss = SpreadsheetApp.openById(NCR_SPREADSHEET_ID), out = {};
+  BIZ_SRC.forEach(src => { out[src.key] = [].concat.apply([], bizYearTabs_(ss, src.re).map(t => bizReadSrc_(t.sh, t.y, src))); });
+  return out;
+}
+function bizReadSrc_(sh, year, src) {
   const last = sh.getLastRow(), lastCol = sh.getLastColumn(); if (last < 2) return [];
   const top = sh.getRange(1, 1, Math.min(12, last), lastCol).getDisplayValues();
   let hr = -1;
@@ -490,6 +517,7 @@ function bizReadSrc_(ss, src) {
     const g = k => (data[k] ? String(data[k][i][0] || '').trim() : '');
     const o = { no: g('no'), project: g('project') };
     if (!o.no || !o.project) continue;
+    o.no = yearNo_(year, o.no); // NO. restarts at 1 every year (2027 on: 'YYYY-NO')
     o.date = bizDate_(g('date'), year); o.type = g('type'); o.cause = g('cause'); o.blame = g('blame'); o.owner = g('owner'); o.content = g('content'); o.action = g('action');
     out.push(o);
   }
@@ -499,23 +527,23 @@ function bizSync_(b) {
   const placed = {};
   const only = b.only ? [].concat(b.only) : null;
   bizRead_('BizProjects').forEach(p => { if (BIZ_SLOTS[p.plant] && (!only || only.indexOf(p.name) >= 0)) placed[bizNorm_(p.name)] = p; });
-  const ss = SpreadsheetApp.openById(NCR_SPREADSHEET_ID);
+  const data = b.src || bizReadAll_();
   const cur = {}; bizRead_('BizIssues').forEach(i => { if (i.src !== 'manual') cur[i.src + '|' + i.srcNo] = i; });
-  const t = now_(); const add = [], acts = []; let changed = 0, hidden = 0;
+  const t = now_(); const add = [], acts = [], upd = []; let changed = 0, hidden = 0;
   const F = ['date', 'project', 'type', 'content', 'cause', 'blame', 'owner', 'srcAction'];
   BIZ_SRC.forEach(src => {
-    bizReadSrc_(ss, src).forEach(o => {
+    data[src.key].forEach(o => {
       const p = placed[bizNorm_(o.project)];
       const ex = cur[src.key + '|' + o.no];
       const skip = BIZ_SKIP_ACTIONS.indexOf(o.action.replace(/\s+/g, '')) >= 0;
       if (ex) {
         if (ex.deleted === 'user') return;
-        if (skip) { if (!ex.deleted) { ex.deleted = 'auto'; ex.updatedAt = t; bizSetRow_('BizIssues', ex._row, ex); hidden++; } return; }
+        if (skip) { if (!ex.deleted) { ex.deleted = 'auto'; ex.updatedAt = t; upd.push(ex); hidden++; } return; }
         const nv = { date: o.date, project: o.project, type: o.type, content: o.content, cause: o.cause, blame: o.blame, owner: o.owner, srcAction: o.action };
         const wasAuto = ex.deleted === 'auto';
         if (!wasAuto && F.every(k => ex[k] === nv[k])) return;
         F.forEach(k => { ex[k] = nv[k]; }); if (wasAuto) ex.deleted = ''; ex.updatedAt = t;
-        bizSetRow_('BizIssues', ex._row, ex); changed++;
+        upd.push(ex); changed++;
         return;
       }
       if (!p || skip) return;
@@ -525,13 +553,20 @@ function bizSync_(b) {
       acts.push([bizId_('BA') + acts.length, id, t, '자동 연동', src.label + ' 부적합 관리대장 NO.' + o.no + ' 등록' + (o.action ? ' (조치사항: ' + o.action + ')' : ''), '미조치']);
     });
   });
+  if (upd.length) {
+    const h = BIZ_SHEETS.BizIssues, rs = upd.map(x => x._row), r0 = Math.min.apply(null, rs), r1 = Math.max.apply(null, rs);
+    const rg = bizSheet_('BizIssues').getRange(r0, 1, r1 - r0 + 1, h.length), v = rg.getValues().map(r => r.map(x => (x instanceof Date ? fmtDate_(x) : String(x === null || x === undefined ? '' : x))));
+    upd.forEach(x => { v[x._row - r0] = bizStr_(h.map(k => x[k])); });
+    rg.setNumberFormat('@').setValues(v);
+  }
   bizAppend_('BizIssues', add); bizAppend_('BizActions', acts);
   PropertiesService.getScriptProperties().setProperty('BIZ_SYNCED_AT', t);
   if (!b.auto || add.length || changed || hidden) bizHist_(b.user || 'auto', 'sync', (b.auto ? '자동 · ' : '') + '신규 ' + add.length + ' / 변경 ' + changed + ' / 숨김 ' + hidden);
   return { added: add.length, changed: changed, hidden: hidden };
 }
-function bizAutoSync_() {
+function bizAutoSync_(locked) {
   if (!PropertiesService.getScriptProperties().getProperty('BIZ_DB_ID')) return; // 비즈타워 not used yet
   try { backlog_(true); bizLists_(true); } catch (e) { console.error('biz refs: ' + e); } // refresh the BACKLOG copy + dropdowns hourly
-  bizSync_({ user: 'auto', auto: true });
+  const src = bizReadAll_();
+  locked(() => bizSync_({ user: 'auto', auto: true, src: src }));
 }

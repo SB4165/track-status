@@ -1238,3 +1238,17 @@ button.stat:hover .k .go { opacity: 1; color: var(--accent); }
 .unp svg { width: 1.2em; height: 1.2em; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; } .card .unp:hover { background: var(--danger); color: #fff; }
 .search-list button.man { color: var(--accent); font-weight: 700; }
 @media (max-width: 900px) { .plan .card .unp { display: none; } }
+
+/* v82: save queue status (저장 중 / 자동 재시도 / 저장 실패) + failed list (queue.js) */
+.sync-at.sq { color: var(--accent); font-weight: 600; }
+.sync-at.sq[data-sq="wait"], .vi.sq-wait { color: #b26a00; cursor: pointer; }
+.sync-at.sq[data-sq="bad"], .vi.sq-bad { color: var(--danger); font-weight: 700; cursor: pointer; text-decoration: underline; }
+.sq-it { border: 1px solid var(--line, #dfe3ea); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; }
+.sq-it small { display: block; color: var(--text-3); margin-top: 2px; }
+.sq-it .sq-er { color: var(--danger); font-size: 13px; margin: 6px 0; }
+.sq-it pre { white-space: pre-wrap; word-break: break-word; font: inherit; font-size: 13px; background: var(--surface-2, rgba(127,127,127,.08)); border-radius: 8px; padding: 8px 10px; margin: 0 0 8px; max-height: 180px; overflow: auto; }
+.sq-it .sq-b { display: flex; gap: 6px; flex-wrap: wrap; }
+.sq-chip { position: fixed; left: 50%; bottom: 72px; transform: translateX(-50%); z-index: 94; border: 0; border-radius: 999px; padding: 10px 18px; font: inherit; font-size: 13px; font-weight: 700; color: #fff; background: #b26a00; box-shadow: var(--shadow-lg); cursor: pointer; max-width: calc(100vw - 32px); }
+.sq-chip[data-sq="bad"] { background: var(--danger); }
+.sq-chip[hidden] { display: none; }
+@media print { .sq-chip { display: none; } }

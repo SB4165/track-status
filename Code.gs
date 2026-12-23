@@ -224,13 +224,70 @@ function getDb_() {
   if (DB_) return DB_;
   const props = PropertiesService.getScriptProperties();
   const id = props.getProperty(wsKey_('DB_ID'));
-  if (id) {
-    try { DB_ = SpreadsheetApp.openById(id); return DB_; } catch (e) { Logger.log('DB open failed, recreating'); }
-  }
+  if (id) return (DB_ = openDb_(id));
   DB_ = SpreadsheetApp.create(WS === 'dev' ? '개발 업무 진행현황 DB' : '트랙 업무 진행현황 DB');
   props.setProperty(wsKey_('DB_ID'), DB_.getId());
   return DB_;
 }
+
+// An existing DB is only ever opened, never replaced: a temporary open failure used to create an empty DB and link it.
+function openDb_(id) {
+  for (let i = 0; ; i++) {
+    try { return SpreadsheetApp.openById(id); }
+    catch (e) { if (i >= 2) throw busyError_('DB를 열지 못했습니다. 잠시 후 다시 시도합니다. (' + ((e && e.message) || e) + ')'); Utilities.sleep(700 * (i + 1)); }
+  }
+}
+function busyError_(msg) { const e = new Error(msg); e.code = 'BUSY'; return e; }
+
+// ===== Saves: queue batches from the page (queue.js) =====
+// body = { action: 'batch', ops: [{ opId, action, key, user, ... }] } — run in order under one lock, each op at most once (opId kept 6 h).
+// A temporary failure (code BUSY) stops the batch; the page sends that op and the ones after it again.
+const BUSY_RE = /Service (error|invoked|unavailable|Spreadsheets|Drive|timed)|서비스( 오류|가 |에 )|timed? ?out|시간이? ?초과|\bLock\b|잠금|server error|서버 오류가/i;
+let LIGHT_ = false; // true while a save runs: actions skip the full read, the reply is read once after the lock is released
+function lock_(lock, ms) { if (!lock.tryLock(ms || 30000)) throw busyError_('다른 저장이 진행 중입니다. 잠시 후 다시 시도합니다.'); }
+function runOps_(ops, lock, exec) {
+  ops = (Array.isArray(ops) ? ops : []).slice(0, 40);
+  if (!ops.length) return [];
+  lock_(lock);
+  const cache = CacheService.getScriptCache();
+  const k = o => 'OP_' + String(o.opId || '').slice(0, 60);
+  const seen = cache.getAll(ops.map(k)) || {};
+  const out = [], mark = {};
+  for (let i = 0; i < ops.length; i++) {
+    const o = ops[i], id = String(o.opId || '');
+    if (!id) { out.push({ opId: id, ok: false, error: 'opId가 없습니다.' }); continue; }
+    if (seen[k(o)] || mark[k(o)]) { out.push({ opId: id, ok: true, dup: true }); continue; }
+    try {
+      const r = exec(o) || {};
+      out.push({ opId: id, ok: true, syncSoon: !!r.syncSoon }); mark[k(o)] = '1';
+    } catch (err) {
+      const m = String((err && err.message) || err), code = (err && err.code) || (BUSY_RE.test(m) ? 'BUSY' : '');
+      out.push({ opId: id, ok: false, error: m, code: code });
+      if (code === 'BUSY') break;
+    }
+  }
+  SpreadsheetApp.flush();
+  if (Object.keys(mark).length) cache.putAll(mark, 21600);
+  lock.releaseLock();
+  return out;
+}
+// three-way check: prev = value the user saw when the window was opened. Fields the user did not change keep the sheet value;
+// a field changed by someone else in the meantime is not overwritten (CONFLICT) unless the user confirms (force3: only the fields they changed).
+const norm3_ = (v) => String(v === null || v === undefined ? '' : v instanceof Date ? fmtDate_(v) : v).replace(/\r\n?/g, '\n').trim();
+function merge3_(b, prev, cur, labels, who) {
+  const out = {}, bad = [];
+  Object.keys(labels).forEach(k => {
+    if (b[k] === undefined) return;
+    if (!prev || prev[k] === undefined) { out[k] = b[k]; return; }
+    const nv = norm3_(b[k]), pv = norm3_(prev[k]), cv = norm3_(cur[k]);
+    if (nv === pv) return;
+    if (!b.force3 && cv !== pv && cv !== nv) { bad.push(labels[k]); return; }
+    out[k] = b[k];
+  });
+  if (bad.length) { const e = new Error('다른 사람이 먼저 수정한 항목입니다: ' + bad.join(', ') + (who ? ' (' + who + ')' : '')); e.code = 'CONFLICT'; throw e; }
+  return out;
+}
+const who3_ = (o) => [o.updatedBy, o.updatedAt].map(norm3_).filter(String).join(' ');
 
 // ===== HTTP =====
 function doGet(e) {
@@ -264,36 +321,27 @@ function doPost(e) {
     useWs_(body.ws);
     migrate_();
     if (/^admin/.test(String(body.action || ''))) return json_(Object.assign({ ok: true }, admin_(body, lock)));
+    if (body.action === 'batch') {
+      LIGHT_ = true;
+      const results = runOps_(body.ops, lock, op => { op.ws = body.ws; checkKey_(op); return act_(op); });
+      LIGHT_ = false;
+      const out = { ok: true, results: results };
+      try { // the saves are done at this point; a failed read only means the page reads again later
+        out.data = Object.assign({ ok: true }, bootstrap_());
+        if ((body.ops || []).some(o => /^(saveBoard|deleteBoard|deleteRef)$/.test(o.action))) out.board = boardData_();
+      } catch (e) { out.readError = String((e && e.message) || e); }
+      return json_(out);
+    }
     checkKey_(body);
     if (body.action === 'checkKey') return json_({ ok: true });
-    lock.waitLock(20000);
-    let result;
-    switch (body.action) {
-      case 'createProject': result = createProject_(body); break;
-      case 'setSlot':       result = setSlot_(body); break;
-      case 'saveStep':      result = saveStep_(body); break;
-      case 'saveMeasure':   result = saveMeasure_(body); break;
-      case 'saveFatGraph':  result = saveFatGraph_(body); break;
-      case 'saveSummary':   result = saveSummary_(body); break;
-      case 'release':       result = release_(body); break;
-      case 'restore':       result = restore_(body); break;
-      case 'saveNote':      result = saveNote_(body); break;
-      case 'updateProject': result = updateProject_(body); break;
-      case 'skipTo':        result = skipTo_(body); break;
-      case 'bulkSkipTo':    result = bulkSkipTo_(body); break;
-      case 'syncProjects':  result = syncProjects_(body); break;
-      case 'unsync':        result = unsync_(body); break;
-      case 'exclude':       result = exclude_(body); break;
-      case 'syncNcr':       result = syncNcr_(body); break;
-      case 'setNcrDone':    result = setNcrDone_(body); break;
-      case 'addUser':       result = addUser_(body); break;
-      case 'removeUser':    result = removeUser_(body); break;
-      case 'saveBoard':     result = saveBoard_(body); break;
-      case 'deleteBoard':   result = deleteBoard_(body); break;
-      case 'saveRef':       result = saveRef_(body); break;
-      case 'deleteRef':     result = deleteRef_(body); break;
-      default: throw new Error('Unknown action');
-    }
+    if (body.action === 'syncNcr') body._src = readNcrSource_(); // slow read before the lock: saves are not blocked meanwhile
+    lock_(lock);
+    LIGHT_ = true;
+    let result = act_(body);
+    LIGHT_ = false;
+    SpreadsheetApp.flush();
+    lock.releaseLock();
+    if (result._boot) { delete result._boot; result = Object.assign(bootstrap_(), result); }
     return json_(Object.assign({ ok: true }, result));
   } catch (err) {
     const out = { ok: false, error: String((err && err.message) || err) };
@@ -301,6 +349,36 @@ function doPost(e) {
     return json_(out);
   } finally {
     try { lock.releaseLock(); } catch (_) { /* not held */ }
+  }
+}
+
+// one save action (runs under the script lock)
+function act_(b) {
+  switch (b.action) {
+    case 'createProject': return createProject_(b);
+    case 'setSlot': return setSlot_(b);
+    case 'saveStep': return saveStep_(b);
+    case 'saveMeasure': return saveMeasure_(b);
+    case 'saveFatGraph': return saveFatGraph_(b);
+    case 'saveSummary': return saveSummary_(b);
+    case 'release': return release_(b);
+    case 'restore': return restore_(b);
+    case 'saveNote': return saveNote_(b);
+    case 'updateProject': return updateProject_(b);
+    case 'skipTo': return skipTo_(b);
+    case 'bulkSkipTo': return bulkSkipTo_(b);
+    case 'syncProjects': return syncProjects_(b);
+    case 'unsync': return unsync_(b);
+    case 'exclude': return exclude_(b);
+    case 'syncNcr': return syncNcr_(b);
+    case 'setNcrDone': return setNcrDone_(b);
+    case 'addUser': return addUser_(b);
+    case 'removeUser': return removeUser_(b);
+    case 'saveBoard': return saveBoard_(b);
+    case 'deleteBoard': return deleteBoard_(b);
+    case 'saveRef': return saveRef_(b);
+    case 'deleteRef': return deleteRef_(b);
+    default: throw new Error('Unknown action');
   }
 }
 
@@ -539,6 +617,7 @@ function now_() { return Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM
 function isActiveRow_(v) { return String(v).toUpperCase() !== 'FALSE'; }
 
 function bootstrap_() {
+  if (LIGHT_) return { _boot: true };
   const layout = readTable_('Layout').filter(r => r.type && isActiveRow_(r.active)).map(r => ({
     id: String(r.id), type: String(r.type), slot: r.slot === '' ? null : Number(r.slot), label: String(r.label || ''),
     x: Number(r.x) || 0, y: Number(r.y) || 0, w: Number(r.w) || 0, h: Number(r.h) || 0,
@@ -675,12 +754,16 @@ function slotError_(slot, occupant) {
 }
 
 // ===== Actions =====
+// id made in the browser: prefix + lowercase letters/digits ('' when not valid)
+function cid_(v, p) { const s = String(v || ''); return new RegExp('^' + p + '[0-9a-z]{8,40}$').test(s) ? s : ''; }
 function createProject_(b) {
   const name = String(b.projectName || '').trim();
   if (!name) throw new Error('프로젝트명이 필요합니다.');
   const ss = getDb_();
   const ps = ss.getSheetByName('Projects');
-  const active = readTable_('Projects').filter(p => p.state === 'active');
+  const allP = readTable_('Projects');
+  if (b.cid && allP.some(p => String(p.id) === String(b.cid))) return bootstrap_(); // already saved (sent twice)
+  const active = allP.filter(p => p.state === 'active');
   if (active.some(p => p.projectName === name)) throw new Error('이미 등록된 진행중 프로젝트입니다.');
   const start = Math.min(Math.max(Number(b.startStep) || 1, 1), STEPS.length);
   const ship = start >= STEPS.length; // 출하완료 = shipped right away (not placed)
@@ -688,13 +771,13 @@ function createProject_(b) {
   if (slot && isPackSlot_(slot) && start < PACK_MIN_STEP) throw packError_();
   if (slot) {
     const occ = active.find(p => Number(p.slot) === slot);
-    if (occ && !b.force) throw slotError_(slot, occ.projectName);
+    if (occ && (!b.force || (b.occ && b.occ !== String(occ.id)))) throw slotError_(slot, occ.projectName);
     if (occ) {
       ps.getRange(occ._row, 2).setValue('');
       history_(b.user, 'setSlot', occ, null, slot + '번 → 미배치 (자리 교체)');
     }
   }
-  const id = 'P' + Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyMMddHHmmss') + Math.floor(Math.random() * 90 + 10);
+  const id = cid_(b.cid, 'P') || 'P' + Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyMMddHHmmss') + Math.floor(Math.random() * 90 + 10);
   const t = now_();
   appendText_(ps, [id, slot, name, ship ? 'shipped' : 'active', '', '', t, b.user || '', t, b.user || '']);
   const rows = STEPS.map(s => [id, s.no, s.name, startDone_(s.no, start) ? '완료' : '대기', '', '', '', '', '', s.file, '', '', '', '']);
@@ -713,7 +796,7 @@ function setSlot_(b) {
   if (slot && isPackSlot_(slot) && currentStepNo_(proj.id) < PACK_MIN_STEP) throw packError_();
   if (slot) {
     const occ = readTable_('Projects').find(p => p.state === 'active' && Number(p.slot) === slot && p.id !== proj.id);
-    if (occ && !b.force) throw slotError_(slot, occ.projectName);
+    if (occ && (!b.force || (b.occ && b.occ !== String(occ.id)))) throw slotError_(slot, occ.projectName);
     if (occ) {
       ps.getRange(occ._row, 2).setValue('');
       history_(b.user, 'setSlot', occ, null, slot + '번 → 미배치 (자리 교체)');
@@ -735,13 +818,14 @@ function saveStep_(b) {
   if (b.status && STATUSES.indexOf(b.status) === -1) throw new Error('잘못된 상태값');
   const h = SHEETS.Steps;
   const cur = st.getRange(row, 1, 1, h.length).getValues()[0];
-  ['status', 'startDate', 'endDate', 'owner', 'progress', 'issue'].forEach(k => {
-    if (b[k] !== undefined) cur[h.indexOf(k)] = b[k];
-  });
+  const co = {}; h.forEach((k, i) => { co[k] = cur[i]; });
+  if (b.autoOwner && norm3_(co.owner)) delete b.owner; // name filled in by the page: never replaces an owner entered meanwhile
+  const set = merge3_(b, b.prev, co, { status: '상태', startDate: '시작일', endDate: '완료일', owner: '담당자', progress: '세부 진행사항', issue: '이슈사항' }, who3_(co));
+  Object.keys(set).forEach(k => { cur[h.indexOf(k)] = set[k]; });
   cur[h.indexOf('updatedAt')] = now_();
   cur[h.indexOf('updatedBy')] = b.user || '';
   st.getRange(row, 1, 1, h.length).setValues([cur]);
-  if (!mfg && b.checks !== undefined && b.checks !== null) saveChecks_(b.projectId, Number(b.stepNo), String(b.checks), b.user);
+  if (!mfg && b.checks !== undefined && b.checks !== null && (!b.prev || b.prev.checks === undefined || norm3_(b.prev.checks) !== norm3_(b.checks))) saveChecks_(b.projectId, Number(b.stepNo), String(b.checks), b.user);
   const prow = projectRow_(b.projectId);
   touchProject_(prow, b.user);
   history_(b.user, mfg ? 'saveMfgStep' : 'saveStep', rowObj_('Projects', prow), rowObj_(sheetName, row), mfg ? '제조' : '');
@@ -778,17 +862,30 @@ function saveMeasure_(b) {
   const t = now_();
   const prow = projectRow_(b.projectId);
   const proj = rowObj_('Projects', prow);
-  const det = [];
+  const det = [], writes = [];
   items.forEach(it => {
     const no = Number(it.stepNo); const def = STEPS[no - 1];
     if (!def || !def.measure) return;
     const row = findRow_(sh, r => String(r[0]) === String(b.projectId) && Number(r[1]) === no);
-    const oldDetail = row < 0 ? '' : String(sh.getRange(row, hw).getValue() || '');
-    const vib = it.vib && typeof it.vib === 'object' ? vibClean_(it.vib) : null; // 진동: {x1:{L:{v,f},S:{v,f}}, x2:{...}}
+    const curRow = row < 0 ? null : sh.getRange(row, 1, 1, hw).getValues()[0];
+    const oldDetail = curRow ? String(curRow[hw - 1] || '') : '';
+    let vib = it.vib && typeof it.vib === 'object' ? vibClean_(it.vib) : null; // 진동: {x1:{L:{v,f},S:{v,f}}, x2:{...}}
+    if (it.prev) {
+      const who = curRow ? who3_({ updatedAt: curRow[4], updatedBy: curRow[5] }) : '';
+      if (vib) {
+        const m = vibMerge_(vib, it.prev.vib, oldDetail, def.name, who, b.force3);
+        vib = m.vib; if (m.kept) ['x1', 'x2'].forEach(x => { it[x] = vibMax_(vib[x]); });
+      } else {
+        const cv = { x1: curRow ? curRow[2] : '', x2: curRow ? curRow[3] : '' };
+        const set = merge3_(Object.assign({ force3: b.force3 }, it), it.prev, cv, { x1: def.name + ' X1', x2: def.name + ' X2' }, who);
+        ['x1', 'x2'].forEach(x => { if (set[x] === undefined) it[x] = cv[x]; });
+      }
+    }
     const vals = [String(b.projectId), String(no), String(it.x1 == null ? '' : it.x1).trim(), String(it.x2 == null ? '' : it.x2).trim(), t, b.user || '', vib ? JSON.stringify(vib) : oldDetail];
-    if (row < 0) appendText_(sh, vals); else sh.getRange(row, 1, 1, vals.length).setNumberFormat('@').setValues([vals]);
+    writes.push([row, vals]);
     det.push(no + '. ' + def.name + (vib ? ' ' + vibText_(vib) : ' X1=' + (vals[2] || '-') + ', X2=' + (vals[3] || '-')));
   });
+  writes.forEach(([row, vals]) => { if (row < 0) appendText_(sh, vals); else sh.getRange(row, 1, 1, vals.length).setNumberFormat('@').setValues([vals]); });
   touchProject_(prow, b.user);
   history_(b.user, 'measure', proj, null, (mfg ? '제조 · ' : '') + det.join(' / '));
   return bootstrap_();
@@ -804,6 +901,25 @@ function vibClean_(v) {
   });
   return o;
 }
+// three-way per cell (X1/X2 × LONG/LEFT, SHORT/RIGHT): cells the user did not change keep the sheet value
+function vibRead_(d) { // stored JSON -> {x1:{L,S},x2:{L,S}}; v79 이전 LT/RT는 L/S로 합침 (큰 값)
+  let o = null; try { o = d ? (typeof d === 'string' ? JSON.parse(d) : d) : null; } catch (_) { o = null; }
+  const c = (h, k) => { const x = (o && o[h] && o[h][k]) || {}; return { v: norm3_(x.v), f: norm3_(x.f) }; };
+  const pick = (a, b) => (!b.v ? a : !a.v || Number(b.v) > Number(a.v) ? b : a);
+  const hh = h => ({ L: pick(c(h, 'L'), c(h, 'LT')), S: pick(c(h, 'S'), c(h, 'RT')) });
+  return { x1: hh('x1'), x2: hh('x2') };
+}
+function vibMerge_(nv, prev, cur, label, who, force) {
+  const p = vibRead_(prev), c = vibRead_(cur), bad = []; let kept = false;
+  ['x1', 'x2'].forEach(h => [['L', 'LONG/LEFT'], ['S', 'SHORT/RIGHT']].forEach(([k, l]) => {
+    const n = nv[h][k], pv = p[h][k].v, cv = c[h][k].v;
+    if (n.v === pv) { if (cv !== n.v) { nv[h][k] = c[h][k]; kept = true; } return; }
+    if (!force && cv !== pv && cv !== n.v) bad.push(label + ' ' + h.toUpperCase() + ' ' + l);
+  }));
+  if (bad.length) { const e = new Error('다른 사람이 먼저 수정한 항목입니다: ' + bad.join(', ') + (who ? ' (' + who + ')' : '')); e.code = 'CONFLICT'; throw e; }
+  return { vib: nv, kept: kept };
+}
+function vibMax_(h) { return ['L', 'S'].map(k => h[k].v).filter(x => x !== '' && isFinite(Number(x))).reduce((m, x) => (m === '' || Number(x) > Number(m) ? x : m), ''); }
 function vibText_(v) {
   return ['x1', 'x2'].map(h => { const ks = VIB_KEYS.filter(([k]) => v[h][k].v); return h.toUpperCase() + ' ' + (ks.length ? ks.map(([k, l]) => l + '=' + v[h][k].v + (v[h][k].f ? '(' + v[h][k].f + ')' : '')).join(' ') : '-'); }).join(' / ');
 }
@@ -857,8 +973,11 @@ function saveSummary_(b) {
   if (b.track === 'mfg') { // 제조 요약: MfgSummary (one row per project)
     const prow = projectRow_(b.projectId);
     const sh = tableSheet_('MfgSummary', ['projectId', 'summaryProgress', 'summaryIssue', 'updatedAt', 'updatedBy']);
-    const vals = [String(b.projectId), String(b.summaryProgress || ''), String(b.summaryIssue || ''), now_(), b.user || ''];
     const row = findRow_(sh, r => String(r[0]) === String(b.projectId));
+    const cr = row < 0 ? ['', '', '', '', ''] : sh.getRange(row, 1, 1, 5).getValues()[0];
+    const co = { summaryProgress: cr[1], summaryIssue: cr[2], updatedAt: cr[3], updatedBy: cr[4] };
+    const sv = Object.assign(co, merge3_(b, b.prev, co, { summaryProgress: '진행사항 요약', summaryIssue: '이슈사항 요약' }, who3_(co)));
+    const vals = [String(b.projectId), String(sv.summaryProgress || ''), String(sv.summaryIssue || ''), now_(), b.user || ''];
     if (row < 0) appendText_(sh, vals); else sh.getRange(row, 1, 1, vals.length).setNumberFormat('@').setValues([vals]);
     touchProject_(prow, b.user);
     history_(b.user, 'saveSummary', rowObj_('Projects', prow), null, '제조 · 진행: ' + (b.summaryProgress || '-') + ' / 이슈: ' + (b.summaryIssue || '-'));
@@ -867,7 +986,9 @@ function saveSummary_(b) {
   const ps = getDb_().getSheetByName('Projects');
   const row = projectRow_(b.projectId);
   const h = SHEETS.Projects;
-  ps.getRange(row, h.indexOf('summaryProgress') + 1, 1, 2).setValues([[b.summaryProgress || '', b.summaryIssue || '']]);
+  const co = rowObj_('Projects', row);
+  const sv = Object.assign({}, co, merge3_(b, b.prev, co, { summaryProgress: '진행사항 요약', summaryIssue: '이슈사항 요약' }, who3_(co)));
+  ps.getRange(row, h.indexOf('summaryProgress') + 1, 1, 2).setNumberFormat('@').setValues([[String(sv.summaryProgress || ''), String(sv.summaryIssue || '')]]);
   touchProject_(row, b.user);
   history_(b.user, 'saveSummary', rowObj_('Projects', row), null, '진행: ' + (b.summaryProgress || '-') + ' / 이슈: ' + (b.summaryIssue || '-'));
   return bootstrap_();
@@ -901,6 +1022,7 @@ function saveNote_(b) {
   const sh = getDb_().getSheetByName('Notes');
   if (String(sh.getRange(1, 5).getValue()) !== 'style') sh.getRange(1, 5).setValue('style'); // text size/weight column
   const row = findRow_(sh, r => r[0] === id);
+  if (row > 0 && b.prev) { const c = sh.getRange(row, 1, 1, 4).getValues()[0]; merge3_(b, b.prev, { content: c[1] }, { content: '내용' }, who3_({ updatedAt: c[2], updatedBy: c[3] })); }
   const vals = [[id, String(b.content || ''), now_(), b.user || '', String(b.style || '')]];
   if (row < 0) appendText_(sh, vals[0]); else sh.getRange(row, 1, 1, 5).setNumberFormat('@').setValues(vals);
   history_(b.user, 'note', null, null, id + ': ' + String(b.content || '').replace(/^<!--rt-->/, '').replace(/<br\s*\/?>|<\/div>/gi, '\n').replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
@@ -1026,7 +1148,7 @@ function syncProjects_(b) {
     let note = ship ? ' / 출하완료로 등록' : '';
     if (slot && (occ[slot] || (isPackSlot_(slot) && start < PACK_MIN_STEP))) { note = ' (' + slot + '번 배치 불가 → 미배치)'; slot = ''; }
     if (slot) occ[slot] = true;
-    const id = base + ('00' + k).slice(-3) + Math.floor(Math.random() * 90 + 10);
+    const id = cid_(it.cid, 'P') || base + ('00' + k).slice(-3) + Math.floor(Math.random() * 90 + 10);
     pRows.push([id, String(slot), name, ship ? 'shipped' : 'active', '', '', t, user, t, user]);
     STEPS.forEach(s => sRows.push([id, s.no, s.name, startDone_(s.no, start) ? '완료' : '대기', '', '', '', '', '', s.file, '', '', '', '']));
     (start > 1 || ship ? mfgDone : mfgNew).push(id);
@@ -1097,6 +1219,8 @@ function ncrSheet_() {
   }
   return sh;
 }
+// records up to 2026 keep the plain NO. they were saved with
+function yearNo_(year, no) { return Number(year) > 2026 ? year + '-' + no : String(no); }
 const ncrNorm_ = (v) => String(v || '').replace(/\s+/g, '').toUpperCase();
 // read the source tab (hidden rows included: getValues ignores row visibility); header row found by text
 function readNcrSource_() {
@@ -1114,17 +1238,21 @@ function readNcrSource_() {
   if (col.done === undefined) col.done = col.no + 1;
   if (col.partNo !== undefined) col.qty = col.partNo + 1;
   if (col.project === undefined) throw new Error('발주 프로젝트 명 열을 찾을 수 없습니다.');
+  // NO. restarts at 1 every year: the year is taken from the title above the header ("2026년 부적합 처리 현황"); from 2027 on the key is 'YYYY-NO'
+  const ym = vals.slice(0, hr).map(r => r.join(' ')).join(' ').match(/(20\d{2})\s*년/), yr = ym ? Number(ym[1]) : 0;
   return vals.slice(hr + 1).map(r => {
     const o = {};
     Object.keys(col).forEach(f => { o[f] = String(r[col[f]] === undefined ? '' : r[col[f]]).trim(); });
+    if (o.no) o.no = yearNo_(yr, o.no);
     return o;
   }).filter(o => o.no && o.project);
 }
 // one-way sync: new NO -> append; existing NO -> refresh every field from the sheet except 처리완료 (web value kept)
 function syncNcr_(b) {
+  const src = b._src || readNcrSource_();
   const names = {};
   readTable_('Projects').filter(p => p.state === 'active' || p.state === 'shipped').forEach(p => { names[ncrNorm_(p.projectName)] = true; });
-  const rows = readNcrSource_().filter(o => names[ncrNorm_(o.project)]);
+  const rows = src.filter(o => names[ncrNorm_(o.project)]);
   const sh = ncrSheet_();
   const cur = {};
   readTable_('Ncr').forEach(r => { cur[String(r.no)] = r; });
@@ -1132,6 +1260,7 @@ function syncNcr_(b) {
   const user = b.user || '';
   const add = [];
   let filled = 0;
+  const upd = [];
   rows.forEach(o => {
     const ex = cur[o.no];
     if (!ex) {
@@ -1141,11 +1270,16 @@ function syncNcr_(b) {
     }
     if (ex === true) return;
     if (!NCR_FIELDS.some(f => String(ex[f] === undefined ? '' : ex[f]) !== (o[f] || ''))) return;
-    const c0 = SHEETS.Ncr.indexOf(NCR_FIELDS[0]) + 1; // NCR_FIELDS are contiguous columns (action..note)
-    sh.getRange(ex._row, c0, 1, NCR_FIELDS.length).setNumberFormat('@').setValues([NCR_FIELDS.map(f => o[f] || '')]);
-    sh.getRange(ex._row, SHEETS.Ncr.indexOf('syncedAt') + 1).setNumberFormat('@').setValue(t);
+    upd.push([ex._row, NCR_FIELDS.map(f => o[f] || '')]);
     filled++;
   });
+  if (upd.length) { // NCR_FIELDS + syncedAt are contiguous columns (action..note, syncedAt): one read + one write for all changed rows
+    const c0 = SHEETS.Ncr.indexOf(NCR_FIELDS[0]) + 1, w = NCR_FIELDS.length + 1;
+    const r0 = Math.min.apply(null, upd.map(u => u[0])), r1 = Math.max.apply(null, upd.map(u => u[0]));
+    const rg = sh.getRange(r0, c0, r1 - r0 + 1, w), v = rg.getValues().map(r => r.map(x => (x instanceof Date ? fmtDate_(x) : String(x === null || x === undefined ? '' : x))));
+    upd.forEach(u => { v[u[0] - r0] = u[1].concat([t]); });
+    rg.setNumberFormat('@').setValues(v);
+  }
   appendRowsText_(sh, add);
   PropertiesService.getScriptProperties().setProperty(wsKey_('NCR_SYNCED_AT'), t);
   // hourly auto sync logs only when something changed
@@ -1172,7 +1306,7 @@ function setNcrDone_(b) {
 
 // ===== 사용자 목록 (상단 사용자 선택, 담당자 자동 입력) — Users sheet, shared by every PC =====
 // users are shared by every workspace (kept in the 트랙 DB)
-function usersDb_() { return WS === 'dev' ? SpreadsheetApp.openById(PropertiesService.getScriptProperties().getProperty('DB_ID')) : getDb_(); }
+function usersDb_() { return WS === 'dev' ? openDb_(PropertiesService.getScriptProperties().getProperty('DB_ID')) : getDb_(); }
 function usersSheet_() {
   const ss = usersDb_();
   let sh = ss.getSheetByName('Users');
@@ -1222,11 +1356,14 @@ function saveBoard_(b) {
   const row = b.id ? findRow_(sh, r => String(r[0]) === String(b.id)) : -1;
   if (row > 0) {
     const cur = sh.getRange(row, 1, 1, BOARD_HEAD.length).getValues()[0];
+    const co = {}; BOARD_HEAD.forEach((k, i) => { co[k] = cur[i]; });
+    const set = merge3_(b, b.prev, co, { date: '날짜', author: '작성자', attendees: '참석자', content: '내용', applyDate: '적용일자', status: '진행현황', note: '비고' }, who3_(co));
+    if (b.prev) Object.keys(f).forEach(k => { if (k !== 'kind' && set[k] === undefined) f[k] = norm3_(co[k]); });
     Object.keys(f).forEach(k => { cur[BOARD_HEAD.indexOf(k)] = String(f[k] || ''); });
     cur[BOARD_HEAD.indexOf('updatedAt')] = t; cur[BOARD_HEAD.indexOf('updatedBy')] = b.user || '';
     sh.getRange(row, 1, 1, BOARD_HEAD.length).setNumberFormat('@').setValues([cur.map(String)]);
   } else {
-    const id = 'B' + Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyMMddHHmmss') + Math.floor(Math.random() * 90 + 10);
+    const id = cid_(b.id, 'B') || 'B' + Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyMMddHHmmss') + Math.floor(Math.random() * 90 + 10);
     const o = Object.assign({ id: id, createdAt: t, createdBy: b.user || '', updatedAt: '', updatedBy: '' }, f);
     appendRowsText_(sh, [BOARD_HEAD.map(k => String(o[k] || ''))]);
   }
@@ -1290,21 +1427,24 @@ function refFile_(id) {
 // Run installNcrTrigger() once from the editor (authorizes triggers). Each run re-schedules itself at the next full hour,
 // and a 1-hour backstop trigger restarts the chain if a run is ever missed.
 function autoSyncNcr() {
+  const props = PropertiesService.getScriptProperties(), lock = LockService.getScriptLock();
   try { scheduleNextNcr_(); } catch (e) { console.error('schedule: ' + e); }
-  const lock = LockService.getScriptLock();
-  if (!lock.tryLock(60000)) return;
-  try {
-    ['track', 'dev'].forEach(ws => {
-      useWs_(ws);
-      if (ws === 'dev' && !PropertiesService.getScriptProperties().getProperty('DEV_DB_ID')) return; // 개발 DB not created yet
-      try { migrate_(); syncNcr_({ user: 'auto', auto: true }); } catch (e) { console.error('autoSyncNcr ' + ws + ': ' + e); }
-    });
-    try { bizAutoSync_(); } catch (e) { console.error('autoSyncNcr biz: ' + e); } // 비즈타워 이슈 (Biz.gs)
-  } finally { lock.releaseLock(); }
+  // the backstop trigger only works when the hourly chain has stopped (no finished run in the last 40 minutes)
+  if (Date.now() - Number(props.getProperty('AUTO_SYNC_DONE') || 0) < 40 * 60000 && new Date().getMinutes() > 5) return;
+  const locked = (fn) => { if (!lock.tryLock(60000)) throw new Error('lock'); try { fn(); SpreadsheetApp.flush(); } finally { lock.releaseLock(); } };
+  let src = null; // 부적합 처리현황 is read once, without the lock
+  try { src = readNcrSource_(); } catch (e) { console.error('autoSyncNcr source: ' + e); }
+  ['track', 'dev'].forEach(ws => {
+    useWs_(ws);
+    if (ws === 'dev' && !props.getProperty('DEV_DB_ID')) return; // 개발 DB not created yet
+    try { migrate_(); if (src) locked(() => syncNcr_({ user: 'auto', auto: true, _src: src })); } catch (e) { console.error('autoSyncNcr ' + ws + ': ' + e); }
+  });
+  try { bizAutoSync_(locked); } catch (e) { console.error('autoSyncNcr biz: ' + e); } // 비즈타워 이슈 (Biz.gs)
+  props.setProperty('AUTO_SYNC_DONE', String(Date.now()));
 }
 function scheduleNextNcr_() {
-  const triggers = ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'autoSyncNcr');
-  triggers.filter(t => t.getEventType() === ScriptApp.EventType.CLOCK && t.getTriggerSource() === ScriptApp.TriggerSource.CLOCK && t.getUniqueId() !== PropertiesService.getScriptProperties().getProperty('NCR_BACKSTOP'))
+  const back = PropertiesService.getScriptProperties().getProperty('NCR_BACKSTOP');
+  ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'autoSyncNcr' && t.getEventType() === ScriptApp.EventType.CLOCK && t.getUniqueId() !== back)
     .forEach(t => ScriptApp.deleteTrigger(t));
   const next = new Date(); next.setMinutes(0, 0, 0); next.setHours(next.getHours() + 1);
   ScriptApp.newTrigger('autoSyncNcr').timeBased().at(next).create();
