@@ -52,36 +52,54 @@
         try { await apiPost({ action: 'checkKey', key: v }); SS.set(KEYN, v); close2(true); res(true); } catch (e) { toast(e.message, true); $('#kOk').disabled = false; }
       };
       $('#kOk').onclick = go; $('#kIn').onkeydown = e => { if (e.key === 'Enter') go(); };
-      setTimeout(() => $('#kIn').focus(), 30);
+      setTimeout(() => { const k = $('#kIn'); if (k) k.focus(); }, 30);
     });
   }
-  // ---------- optimistic saves: apply on screen now, send to the server in order in the background ----------
-  // pending ops survive a reload (localStorage biz.pending) and are re-applied over fresh server data until saved
-  const Q = { ops: [], running: false, fails: 0 };
-  try { Q.ops = JSON.parse(LS.get('biz.pending') || '[]').filter(o => o && o.body && o.body.action); } catch (_) { Q.ops = []; }
+  // ---------- saves: drawn now, sent in order in the background (queue.js: batched, retried, kept after a reload) ----------
   const cid = (p) => p + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-  function savePending() {
-    const strip = o => Object.assign({}, o, { body: Object.assign({}, o.body, { key: undefined }) });
-    try { LS.set('biz.pending', JSON.stringify(Q.ops.map(strip))); }
-    catch (_) { try { LS.set('biz.pending', JSON.stringify(Q.ops.map(o => { const x = strip(o); if (x.body.photos) x.body = Object.assign({}, x.body, { photos: [], lostPhotos: x.body.photos.length }); return x; }))); } catch (__) { /* storage full */ } }
-    showQueue();
-  }
+  const ACTN = { assign: '프로젝트 배치', unassign: '배치 해제', moveSlot: '칸 이동', setShip: '출하 표시', saveIssue: '이슈 저장', deleteIssue: '이슈 삭제', addAction: '조치 기록 추가', deleteAction: '조치 기록 삭제', addUser: '사용자 추가', removeUser: '사용자 삭제' };
+  let applied = 0; // +1 for every confirmed save: a read that started before it is older than the screen and is ignored
+  const SQ = window.SaveQueue({
+    prefix: DEMO ? 'biz.pq.demo.' : 'biz.pq.',
+    hasKey: () => !S.data || !S.data.keyRequired || !!SS.get(KEYN), askKey: () => askKey(), dropKey: () => SS.del(KEYN),
+    label: (b) => { const i = S.data && S.data.issues.find(x => x.id === (b.issueId || b.id || (b.issue || {}).id)); return [ACTN[b.action] || b.action, b.name || (b.issue && b.issue.project) || (i ? i.project : '')].filter(Boolean).join(' · '); },
+    text: (b) => (b.action === 'saveIssue' ? [b.issue.content, b.issue.owner && '담당자: ' + b.issue.owner, b.issue.due && '예정일: ' + b.issue.due, b.issue.status && '상태: ' + b.issue.status].filter(Boolean).join('\n') : b.action === 'addAction' ? [b.text, b.status && '상태: ' + b.status, (b.photos || []).length && '사진 ' + b.photos.length + '장'].filter(Boolean).join('\n') : ''),
+    onChange: () => showQueue(),
+    async send(ops) {
+      const list = ops.map(op => Object.assign({}, op.body, { opId: op.opId, key: SS.get(KEYN) || undefined }));
+      if (DEMO) return Demo.batch(list);
+      const j = await (await fetch(API, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ ws: 'biz', action: 'batch', ops: list }), redirect: 'follow' })).json();
+      if (!j.ok) throw new Error(j.error || '서버 오류');
+      return j;
+    },
+    onReply(j, done, bad) {
+      applied++;
+      if (done.some(op => op.result && op.result.syncSoon)) { S.syncSoon = true; clearTimeout(S.syncT); S.syncT = setTimeout(() => { S.syncSoon = false; load(false); }, 60000); }
+      if (bad.length) load(false); // back to the server value; the entered text stays in the failed list
+    },
+    onIdle() { clearTimeout(S.reloadT); S.reloadT = setTimeout(() => { if (!SQ.count()) load(false); }, 1200); },
+  });
+  try { // saves left by the previous version (v78~v81)
+    JSON.parse(LS.get('biz.pending') || '[]').forEach(o => { if (o && o.body && o.body.action) SQ.add(o.body); }); localStorage.removeItem('biz.pending');
+  } catch (_) { /* ignore */ }
   function showQueue() {
-    const el = $('#bzQueue'); if (!el) return;
-    const n = Q.ops.length; el.hidden = !n && !S.syncSoon;
-    el.innerHTML = n ? `<span class="spin" aria-hidden="true"></span>저장 중 ${n}건` : S.syncSoon ? '<span class="spin" aria-hidden="true"></span>이슈 연동 중…' : '';
+    const el = $('#bzQueue'); if (!el) return; const st = SQ && SQ.status();
+    el.hidden = !st && !S.syncSoon; el.className = 'vi bz-q' + (st ? ' sq-' + st.cls : '');
+    el.innerHTML = st ? (st.cls === 'run' ? '<span class="spin" aria-hidden="true"></span>' : '') + esc(st.text) : S.syncSoon ? '<span class="spin" aria-hidden="true"></span>이슈 연동 중…' : '';
+    setSync();
   }
   async function mutate(body, okMsg) {
     if (!(await needKey())) return null;
     if (body.action === 'sync') { // needs the server's full answer
       S.busy++; setSync();
-      try { const j = await apiPost(body); setData(j); if (okMsg) toast(okMsg); return j; } catch (e) { toast(e.message, true); return null; } finally { S.busy--; setSync(); }
+      try { const j = await apiPost(body); applied++; setData(j); if (okMsg) toast(okMsg); return j; } catch (e) { toast(e.message, true); return null; } finally { S.busy--; setSync(); }
     }
     try { prepare(body); } catch (e) { toast(e.message, true); return null; }
+    body.user = LS.get('biz.user') || '';
     applyLocal(body, S.data);
-    Q.ops.push({ body, at: Date.now() }); savePending();
-    render(); if (okMsg) toast(okMsg);
-    pump();
+    SQ.add(body);
+    if (okMsg) toast(okMsg);
+    render();
     return { ok: true, local: true };
   }
   // fill in what the server would decide, so screen and server agree (ids, free slot)
@@ -93,7 +111,7 @@
       if (n && !b.slot) { const used = {}; d.projects.forEach(p => { if (p.plant === b.plant && p.slot && p.name !== b.name) used[p.slot] = 1; }); for (let i = from; i <= to; i++) if (!used[i]) { b.slot = i; break; } }
       if (n && !b.slot) throw new Error(TABN[b.plant] + (rz ? ' 로봇 배치존' : '') + '에 빈 칸이 없습니다.');
       const r = Backlog.find(b.name) || d.refs.find(x => x.name === b.name); if (r) { b.type = r.type; b.ship = r.ship; }
-      b.force = true;
+      const oc = n && d.projects.find(p => p.plant === b.plant && p.slot === b.slot && p.name !== b.name); b.force = true; b.occ = oc ? oc.id : '';
     }
     if (b.action === 'saveIssue' && !b.issue.id) { b.issue.cid = cid('BI'); b.acid = cid('BA'); }
     if (b.action === 'addAction') b.cid = cid('BA');
@@ -146,32 +164,15 @@
       case 'removeUser': d.users = d.users.filter(u => u !== b.name); break;
     }
   }
-  async function pump() {
-    if (Q.running) return; Q.running = true;
-    try {
-      while (Q.ops.length) {
-        const op = Q.ops[0];
-        let j;
-        try { j = await apiPost(Object.assign({}, op.body)); }
-        catch (e) {
-          if (/비밀번호/.test(e.message)) { toast(e.message, true); if (!(await askKey())) { Q.ops = []; savePending(); await load(false); break; } continue; }
-          if (/Failed to fetch|NetworkError|network|Load failed/i.test(e.message) && Q.fails < 6) { Q.fails++; showQueue(); await new Promise(r => setTimeout(r, 3000 * Q.fails)); continue; }
-          Q.fails = 0; Q.ops.shift(); savePending();
-          toast('저장하지 못해 되돌렸습니다: ' + e.message, true);
-          await load(false); continue;
-        }
-        Q.fails = 0; Q.ops.shift(); savePending();
-        if (j && j.syncSoon) { S.syncSoon = true; showQueue(); clearTimeout(S.syncT); S.syncT = setTimeout(() => { S.syncSoon = false; load(false); }, 60000); }
-      }
-    } finally { Q.running = false; showQueue(); }
-    clearTimeout(S.reloadT); S.reloadT = setTimeout(() => { if (!Q.ops.length) load(false); }, 1200);
-  }
+  // while something is being typed the page behind is updated later (when the field is left), so a background reload never clears it
+  const typing = () => { const e = document.activeElement; return !!e && e !== document.body && /^(INPUT|TEXTAREA|SELECT)$/.test(e.tagName) && e.id !== 'bzQ' && !/^(checkbox|radio|file|button)$/.test(e.type) && !!e.closest('#bzView, #overlay, #fpop'); };
   function setData(j) {
-    S.data = j; Q.ops.forEach(o => applyLocal(o.body, S.data));
+    S.data = j; SQ.live().forEach(o => { try { applyLocal(o.body, S.data); } catch (_) { /* gone on the server */ } });
     Object.keys(thumbCache).forEach(k => delete thumbCache[k]);
-    S.loadedAt = new Date(); render();
+    S.loadedAt = new Date();
+    if (typing()) { S.stale = true; renderTabs(); setSync(); } else render();
   }
-  window.addEventListener('beforeunload', e => { if (Q.ops.length) { e.preventDefault(); e.returnValue = ''; } });
+  document.addEventListener('focusout', () => setTimeout(() => { if (S.stale && !typing()) render(); }, 150));
 
   // ===================== data helpers =====================
   const D = () => S.data || { projects: [], issues: [], actions: [], refs: [], lists: { causes: [], blames: {} }, users: [], slots: { 1: 15, 2: 6, 3: 15 }, robots: { 1: 5 }, today: ymd(new Date()) };
@@ -279,7 +280,7 @@
     if (!k) {
       open2('관리자 로그인', `<p class="bz-hint">관리자 비밀번호(ADMIN_KEY)를 입력하세요. 탭을 닫으면 해제됩니다.</p><label class="bz-f"><span>관리자 비밀번호</span><input type="password" id="aKey" autocomplete="current-password"></label><div class="bz-row end"><button class="btn" data-x>취소</button><button class="btn primary" id="aOk">확인</button></div>`);
       const go = async () => { const v = $('#aKey').value; if (!v) return; $('#aOk').disabled = true; try { await adminPost({ action: 'adminCheck', adminKey: v }); SS.set('track.admin', v); close2(true); openAdmin(); } catch (e) { toast(e.message, true); const b = $('#aOk'); if (b) b.disabled = false; } };
-      $('#aOk').onclick = go; $('#aKey').onkeydown = e => { if (e.key === 'Enter') go(); }; setTimeout(() => $('#aKey').focus(), 30); return;
+      $('#aOk').onclick = go; $('#aKey').onkeydown = e => { if (e.key === 'Enter') go(); }; setTimeout(() => { const k = $('#aKey'); if (k) k.focus(); }, 30); return;
     }
     let st = {}; try { st = (await adminPost({ action: 'adminCheck', adminKey: k })).status || {}; } catch (e) { SS.del('track.admin'); toast(e.message, true); return; }
     const T = [['qa', '품질 · 비즈타워 · 프로젝트 관리 (트랙·개발 공통)'], ['mfg', '제조 (트랙)'], ['admin', '관리자']];
@@ -300,9 +301,11 @@
 
   // ===================== render =====================
   function render() {
+    S.stale = false;
     renderTabs(); setSync();
     const v = $('#bzView');
     if (!S.data) { v.innerHTML = '<div class="bz-empty">불러오는 중…</div>'; return; }
+    if (S.tab !== 'in') v.dataset.tab = '';
     if (S.tab === 'all') renderAll(v);
     else if (S.tab === '1' || S.tab === '2' || S.tab === '3') renderPlant(v, S.tab);
     else if (S.tab === 'in') renderManual(v, S.tab);
@@ -411,9 +414,11 @@
   window.addEventListener('resize', () => { clearTimeout(fitCards.t); fitCards.t = setTimeout(fitCards, 120); });
   function renderManual(v, t) {
     const all = rows().filter(r => r.tab === t), o = stats(all);
+    const old = v.dataset.tab === t && !S.formDone ? $('#addBox', v) : null; S.formDone = false; const foc = old && old.contains(document.activeElement) ? document.activeElement : null;
     v.innerHTML = `<section class="bz-add" id="addBox">${addForm(t)}</section>
       <section class="bz-sec"><div class="bz-sh"><h3>${TABN[t]} 이슈</h3><span>미결 ${o.open} · 지연 ${o.delay}</span><span class="grow"></span>${capBtnHTML(t)}</div>${toolbar()}<div id="gMan"></div></section>`;
-    bindAdd($('#addBox'), t);
+    v.dataset.tab = t;
+    if (old && old.dataset.used) { $('#addBox').replaceWith(old); if (foc) foc.focus(); } else { bindAdd($('#addBox'), t); $('#addBox').addEventListener('input', e => { e.currentTarget.dataset.used = '1'; }); }
     bindToolbar(v, () => { issueGrid($('#gMan'), visible(rows().filter(r => r.tab === t)), 'm' + t, false, true); });
     issueGrid($('#gMan'), visible(all), 'm' + t, false, true);
   }
@@ -512,9 +517,8 @@
     const cell = t => t && t.closest && t.closest('td[data-r]');
     const paint = (a, b) => { $$('td.sel', el).forEach(t => t.classList.remove('sel')); if (!a || !b) return; const r1 = Math.min(a.r, b.r), r2 = Math.max(a.r, b.r), c1 = Math.min(a.c, b.c), c2 = Math.max(a.c, b.c); $$('td[data-r]', el).forEach(t => { const r = +t.dataset.r, cc = +t.dataset.c; if (r >= r1 && r <= r2 && cc >= c1 && cc <= c2) t.classList.add('sel'); }); g.range = { r1, r2, c1, c2 }; };
     const tb = $('tbody', el);
-    tb.addEventListener('mousedown', e => { const t = cell(e.target); if (!t || e.target.closest('button') || matchMedia('(max-width:760px)').matches) return; const p = { r: +t.dataset.r, c: +t.dataset.c }; if (e.shiftKey && anchor) { e.preventDefault(); paint(anchor, p); moved = true; return; } anchor = p; drag = true; moved = false; });
+    tb.addEventListener('mousedown', e => { const t = cell(e.target); if (!t || e.target.closest('button') || matchMedia('(max-width:760px)').matches) return; const p = { r: +t.dataset.r, c: +t.dataset.c }; if (e.shiftKey && anchor) { e.preventDefault(); paint(anchor, p); moved = true; return; } anchor = p; drag = true; moved = false; document.addEventListener('mouseup', () => { drag = false; }, { once: true }); });
     tb.addEventListener('mouseover', e => { if (!drag) return; const t = cell(e.target); if (!t) return; const p = { r: +t.dataset.r, c: +t.dataset.c }; if (p.r !== anchor.r || p.c !== anchor.c) { moved = true; paint(anchor, p); window.getSelection().removeAllRanges(); } });
-    document.addEventListener('mouseup', () => { drag = false; }, { once: true });
     tb.addEventListener('click', e => {
       if (e.target.closest('button')) return; const t = cell(e.target); if (!t) return;
       if (moved || e.shiftKey) { moved = false; return; }
@@ -634,6 +638,8 @@
       if (!issue.project) { toast('프로젝트를 입력하세요', true); f('project').focus(); return; }
       if (!issue.content) { toast('이슈 내용을 입력하세요', true); f('content').focus(); return; }
       const btn = $('[data-add]', box); btn.disabled = true;
+      if (!(await needKey())) { btn.disabled = false; return; }
+      if (!preset) S.formDone = true; // registered: the form starts empty again
       const j = await mutate({ action: 'saveIssue', issue, photos: pq.slice() }, '이슈를 등록했습니다');
       btn.disabled = false;
       if (j && preset) { closeModal(); openProject(preset.id); }
@@ -643,6 +649,7 @@
   function bindPhotos(box, queue) {
     const q = $('.ph-q', box);
     const draw = () => { q.innerHTML = queue.map((p, i) => `<span class="ph-t"><img src="${p.thumb}" alt="첨부 사진 ${i + 1}"><button data-rm="${i}" aria-label="사진 빼기">✕</button></span>`).join(''); };
+    queue.draw = draw;
     $$('[data-ph]', box).forEach(inp => inp.onchange = async () => {
       for (const file of [...inp.files].slice(0, 10 - queue.length)) { try { queue.push(await shrink(file)); } catch (e) { toast('사진을 읽지 못했습니다: ' + file.name, true); } }
       inp.value = ''; draw();
@@ -740,9 +747,27 @@
   }
 
   // ---------- issue detail ----------
+  // IW = the open issue window: raw = stored values when drawn (sent as prev), shown = what the fields showed; other values are "typed, not saved"
+  const IF = ['date', 'project', 'type', 'content', 'cause', 'blame', 'owner', 'due', 'doneAt'];
+  const IW = { id: null, raw: {}, shown: {}, st: '', pq: null, saved: '' };
+  function issueTyped() {
+    const lf = IW.saved === 'lf', act = IW.saved === 'act'; IW.saved = '';
+    const e = document.activeElement, inA = e && e.id === 'aText';
+    return { f: lf ? [] : $$('#mBody .lf [name]').filter(x => IW.shown[x.name] !== undefined && x.value !== IW.shown[x.name]).map(x => [x.name, x.value, IW.raw[x.name]]), st: lf ? '' : IW.st, stRaw: IW.raw.status,
+      text: act ? '' : ($('#aText') || {}).value || '', ast: act ? '' : ($('#aSt') || {}).value || '', pq: act ? [] : (IW.pq || []).slice(), foc: inA ? [e.selectionStart, e.selectionEnd] : null };
+  }
+  function issuePut(t, pq) {
+    t.f.forEach(([n, v, raw]) => { const e = $(`#mBody .lf [name=${n}]`); if (!e) return; if (e.tagName === 'SELECT' && ![...e.options].some(o => o.value === v)) e.add(new Option(v, v)); e.value = v; if (n === 'cause' && e.onchange) e.onchange(); IW.raw[n] = raw; });
+    if (t.st) { const b = $(`#mBody [data-st="${t.st}"]`); if (b) b.click(); IW.raw.status = t.stRaw; }
+    if (t.text) $('#aText').value = t.text;
+    if (t.ast) $('#aSt').value = t.ast;
+    if (t.pq.length) { pq.push(...t.pq); if (pq.draw) pq.draw(); }
+    if (t.foc) { $('#aText').focus(); $('#aText').setSelectionRange(t.foc[0], t.foc[1]); }
+  }
   function openIssue(id, keep) {
     const r = rows().find(x => x.id === id); if (!r) { toast('이슈를 찾을 수 없습니다', true); return; }
     const scroll = keep ? ($('#mBody') || {}).scrollTop : 0;
+    const typed = keep && S.openIssue === id && IW.id === id ? issueTyped() : null;
     S.openIssue = id;
     const manual = r.src === 'manual', L = D().lists || { causes: [], blames: {} };
     const acts = D().actions.filter(a => a.issueId === id).sort((a, b) => b.at.localeCompare(a.at));
@@ -775,19 +800,27 @@
       </div></div><datalist id="bzUserL2">${D().users.map(u => `<option value="${esc(u)}">`).join('')}</datalist>`;
     openModal(false);
     if (keep) $('#mBody').scrollTop = scroll;
+    IW.id = id; IW.pq = null; IW.st = ''; IW.shown = {}; IW.raw = Object.fromEntries(IF.concat('status').map(k => [k, String(r[k] || '')]));
+    $$('.lf [name]', $('#mBody')).forEach(e => { IW.shown[e.name] = e.value; });
     const body = $('#mBody'); const fv = n => { const e = body.querySelector(`.lf [name=${n}]`); return e ? e.value.trim() : undefined; };
     let st = '';
-    $$('[data-st]', body).forEach(b => b.onclick = () => { st = b.dataset.st; $$('[data-st]', body).forEach(x => { x.className = x === b ? 'on ' + ST[{ 미조치: 'todo', 조치중: 'doing', 완료: 'done', 보류: 'hold' }[st]][1] : ''; }); });
+    $$('[data-st]', body).forEach(b => b.onclick = () => { st = b.dataset.st; IW.st = st; $$('[data-st]', body).forEach(x => { x.className = x === b ? 'on ' + ST[{ 미조치: 'todo', 조치중: 'doing', 완료: 'done', 보류: 'hold' }[st]][1] : ''; }); });
     const cs = body.querySelector('.lf [name=cause]'); if (cs) cs.onchange = () => { const bl = L.blames[cs.value] || []; body.querySelector('.lf [name=blame]').innerHTML = '<option value="">선택</option>' + bl.map(x => `<option>${esc(x)}</option>`).join(''); };
-    $('#iSave').onclick = () => { const issue = { id }; ['date', 'project', 'type', 'content', 'cause', 'blame', 'owner', 'due', 'doneAt'].forEach(k => { const v = fv(k); if (v !== undefined && (manual || ['owner', 'due', 'doneAt'].includes(k))) issue[k] = v; }); if (st) issue.status = st; mutate({ action: 'saveIssue', issue }, '저장했습니다'); };
+    $('#iSave').onclick = () => {
+      const issue = { id }, prev = {};
+      IF.forEach(k => { const v = fv(k); if (v !== undefined && (manual || ['owner', 'due', 'doneAt'].includes(k))) { issue[k] = v === IW.shown[k] ? IW.raw[k] : v; prev[k] = IW.raw[k]; } });
+      if (st) { issue.status = st; prev.status = IW.raw.status; }
+      IW.saved = 'lf'; mutate({ action: 'saveIssue', issue, prev }, '저장했습니다').then(j => { if (!j) IW.saved = ''; });
+    };
     $('#iDel').onclick = async () => { if (await confirmBox(`이 이슈를 삭제할까요?\n${r.project} · ${r.content}`)) { const j = await mutate({ action: 'deleteIssue', id }, '삭제했습니다'); if (j) { if (S.openProject) openProject(S.openProject); else closeModal(); } } };
-    const pq = []; bindPhotos($('.bz-act', body), pq);
+    const pq = []; bindPhotos($('.bz-act', body), pq); IW.pq = pq;
+    if (typed) issuePut(typed, pq);
     $('#aAdd').onclick = async () => {
       const text = $('#aText').value.trim(), status = $('#aSt').value;
       if (!text && !pq.length && !status) { toast('조치 내용이나 사진을 입력하세요', true); return; }
-      $('#aAdd').disabled = true;
+      if (!(await needKey())) return;
+      IW.saved = 'act';
       await mutate({ action: 'addAction', issueId: id, text, status, photos: pq.slice() }, '기록을 추가했습니다');
-      const b = $('#aAdd'); if (b) b.disabled = false;
     };
     $$('[data-dela]', body).forEach(b => b.onclick = async () => { if (await confirmBox('이 조치 기록(사진 포함)을 삭제할까요?')) mutate({ action: 'deleteAction', id: b.dataset.dela }, '기록을 삭제했습니다'); });
     if (r.photos) loadThumbs(id);
@@ -892,13 +925,17 @@
   let toastT;
   function toast(msg, err) { const t = $('#toast'); t.textContent = msg; t.className = 'toast' + (err ? ' err' : ''); t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, err ? 4200 : 2600); }
   async function load(manual) {
+    const seen = applied, no = (load.n = (load.n || 0) + 1);
     try {
-      setData(await apiGet({}));
+      const j = await apiGet({});
+      if (seen === applied && no > (load.used || 0)) { load.used = no; setData(j); } // otherwise a save was confirmed (or a newer read arrived) meanwhile
+      else if (seen !== applied && !SQ.count()) { clearTimeout(S.reloadT); S.reloadT = setTimeout(() => load(false), 300); }
       if (manual) toast('새로 불러왔습니다');
       $('#banner').hidden = true;
     } catch (e) { $('#banner').hidden = false; $('#banner').textContent = '데이터를 불러오지 못했습니다: ' + e.message; setSync(); }
   }
-  setInterval(() => { if ($('#overlay').hidden && $('#overlay2').hidden && !S.busy && !Q.ops.length && document.visibilityState === 'visible') load(false); }, 5 * 60 * 1000);
+  setInterval(() => { if ($('#overlay').hidden && $('#overlay2').hidden && !S.busy && !SQ.count() && document.visibilityState === 'visible') load(false); }, 5 * 60 * 1000);
+  $('#bzQueue').addEventListener('click', () => SQ.open());
 
   // ===================== demo backend (?demo=1) =====================
   const Demo = (() => {
@@ -939,6 +976,11 @@
         if (p.action === 'photo') { const x = db.photos.find(y => y.id === p.id); const m = x.data.match(/^data:([^;]+);base64,(.*)$/); return { ok: true, name: x.name, mime: m[1], data: m[2] }; }
         return boot();
       },
+      async batch(list) { // like the server: in order, each opId once
+        const results = []; this._seen = this._seen || new Set();
+        for (const b of list) { if (!this._seen.has(b.opId)) { await this.post(b); this._seen.add(b.opId); } results.push({ opId: b.opId, ok: true }); }
+        return { ok: true, results };
+      },
       async post(b) {
         const P = db.projects, I = db.issues;
         if (b.action === 'checkKey') return { ok: true };
@@ -959,5 +1001,5 @@
   })();
 
   // ===================== start =====================
-  renderWs(); renderUser(); render(); showQueue(); load(false).then(() => { if (Q.ops.length) pump(); });
+  renderWs(); renderUser(); render(); showQueue(); (async () => { while (!S.data) { await load(false); if (!S.data) await new Promise(r => setTimeout(r, 5000)); } SQ.start(); })();
 })();

@@ -36,8 +36,10 @@
     filter: 'active', q: '', group: '',
     openProjectId: null, openStep: null, openTrack: 'qa',
     dash: DEV ? 'qa' : 'all', // dashboard view: 'all' (통합, read-only) | 'mfg' (제조) | 'qa' (품질)
-    pending: 0, queue: Promise.resolve(), idMap: {}, psel: new Set(),
+    get pending() { return SQ ? SQ.count() : 0; }, // saves not confirmed by the server yet
+    psel: new Set(),
   };
+  let SQ = null; // save queue (queue.js), created below
 
   // ===================== API =====================
   async function apiGet(params) {
@@ -90,7 +92,7 @@
   const locOf = (n) => String((((state.data && state.data.notes) || {})['loc:' + n] || {}).content || '').trim();
   const typesHTML = (n) => { if (DEV) { const l = locOf(n); return `<div class="types loc" data-loc="${esc(n)}" title="눌러서 장비 위치 입력"><span class="lk">장비 위치</span><span class="lv">${l ? esc(l) : '<span class="muted">미입력</span>'}</span></div>`; } const t = slotTypes(n); return t.length ? `<div class="types">${t.map(x => `<i>${esc(x)}</i>`).join('')}</div>` : ''; };
   const bySlot = () => { const m = {}; activeProjects().forEach(p => { if (p.slot) m[Number(p.slot)] = p; }); return m; };
-  const byId = (d, id) => d.projects.find(x => x.id === id || x.id === state.idMap[id]);
+  const byId = (d, id) => d.projects.find(x => x.id === id);
   // project set: 'MISC-MPR7 #1' -> 'MISC-#1', 'RD-SH-13-013 EMR#1' -> 'RD-SH-13-013'
   const groupOf = (name) => {
     const n = String(name || '').trim();
@@ -98,7 +100,7 @@
     m = n.match(/^([A-Za-z]+)-[A-Za-z]+\d*\s*(#\d+)$/); if (m) return m[1] + '-' + m[2];
     m = n.match(/^(.+?)\s*#\d+$/); return m ? m[1] : n;
   };
-  const findProject = (id) => projects().find(p => p.id === id || p.id === state.idMap[id]);
+  const findProject = (id) => projects().find(p => p.id === id);
   // 제조 track: same project, steps = p.mfg (no manual summaries); placement is shared with 품질
   const mfgDefs = () => (state.data && state.data.mfgStepDefs) || [];
   const vpM = (p) => Object.assign({}, p, { steps: p.mfg || [], summaryProgress: p.mfgSumProg || '', summaryIssue: p.mfgSumIssue || '', _mfg: true }); // 제조 요약 = MfgSummary
@@ -241,6 +243,7 @@
     });
   }
 
+  const newPid = () => 'P' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); // project id made in the browser (server keeps it)
   // yes/no dialog
   function confirmBox(title, msg) {
     return new Promise(resolve => {
@@ -255,6 +258,8 @@
     });
   }
 
+  // the change is drawn right away; the queue sends it in the background (batched, retried, kept after a reload)
+  // apply(d, user, re): re = true when it is drawn again over fresh server data (no side effects then)
   function mutate(body, okMsg, apply, after) {
     if (!body.scope && (body.track === 'mfg' || (body.action === 'saveNote' && /^mfg:/.test(body.id)) || (body.action === 'setSlot' && state.tab === 'board' && state.dash === 'mfg'))) body.scope = 'mfg';
     if (!body.key && needKey(body.scope)) { askKey(body.scope).then(ok => { if (ok) mutate(body, okMsg, apply, after); }); return false; }
@@ -262,38 +267,65 @@
     if (apply) {
       try { apply(state.data, user); } catch (e) { toast(e.message, true); render(); return false; }
     }
-    render();
+    if (!mutate.hold) render();
     if (after) after();
     if (okMsg) toast(okMsg);
-    state.pending++; syncLabel();
-    const sent = Object.assign({}, body, { user }); if (sent.key) sent._once = 1;
-    const tmp = sent._tmp; delete sent._tmp;
-    state.queue = state.queue.then(async () => {
-      if (sent.projectId && state.idMap[sent.projectId]) sent.projectId = state.idMap[sent.projectId];
-      if (sent.projectIds) sent.projectIds = sent.projectIds.map(x => state.idMap[x] || x);
-      try {
-        const j = await apiPost(sent);
-        if (tmp) {
-          const real = j.projects.find(p => p.state === 'active' && p.projectName === sent.projectName);
-          if (real) { state.idMap[tmp] = real.id; if (state.openProjectId === tmp) state.openProjectId = real.id; }
-        }
-        state.pending--;
-        if (state.pending === 0) { state.data = j; render(true); }
-      } catch (e) {
-        state.pending--;
-        toast('저장 실패: ' + e.message, true);
-        if (/비밀번호/.test(e.message)) state.queue = Promise.resolve();
-        try { state.data = await apiGet({ action: 'bootstrap' }); render(true); } catch (_) { render(); }
-      }
-      syncLabel();
-    });
+    const sent = Object.assign({}, body, { user }); const key = sent.key; delete sent.key; // one-time password (FAT 업로드): memory only
+    SQ.add(sent, { apply, key });
     return true;
   }
-  function syncLabel() {
-    $('#lastSync').textContent = state.pending
-      ? `저장 중… (${state.pending})`
-      : (DEMO ? '데모 모드 · ' : '') + '최종 동기화 ' + new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
+  // server data replaces the local copy; saves still waiting are drawn again on top, so nothing the user entered disappears
+  let applied = 0; // +1 for every server answer used: an older answer that arrives late is ignored
+  function setServer(j) {
+    applied++; state.data = j;
+    SQ.live().forEach(op => { const f = op.apply || localApply(op.body); if (f) { try { f(state.data, op.body.user || '', true); } catch (_) { /* gone on the server */ } } });
+    render(true);
   }
+  // saves left from an earlier visit have no closure: the common ones are redrawn from the request itself
+  function localApply(b) {
+    const P = (d) => byId(d, b.projectId);
+    switch (b.action) {
+      case 'saveStep': return (d) => { const p = P(d); const s = p && ((b.track === 'mfg' ? p.mfg : p.steps) || []).find(x => Number(x.stepNo) === Number(b.stepNo)); if (s) ['status', 'startDate', 'endDate', 'owner', 'progress', 'issue', 'checks'].forEach(k => { if (b[k] !== undefined) s[k] = b[k]; }); };
+      case 'saveSummary': return (d) => { const p = P(d); if (!p) return; if (b.track === 'mfg') { p.mfgSumProg = b.summaryProgress; p.mfgSumIssue = b.summaryIssue; } else { p.summaryProgress = b.summaryProgress; p.summaryIssue = b.summaryIssue; } };
+      case 'saveNote': return (d, u) => { d.notes = d.notes || {}; d.notes[b.id] = { content: b.content, style: b.style || '', updatedAt: nowStr(), updatedBy: u }; };
+      case 'setSlot': return (d) => applySlot(d, b.projectId, b.slot);
+      case 'setNcrDone': return (d) => (d.ncr || []).forEach(r => { if ((b.nos || []).includes(r.no)) r.done = b.done; });
+      default: return null;
+    }
+  }
+  const ACTN = { createProject: '프로젝트 등록', setSlot: '배치 변경', saveStep: '공정 저장', saveMeasure: '측정값 저장', saveFatGraph: 'FAT 그래프 저장', saveSummary: '요약 저장', release: '출하·삭제', restore: '복원', saveNote: '기타사항 저장', updateProject: '프로젝트명 변경', skipTo: '시작 공정 지정', bulkSkipTo: '공정 일괄 지정', syncProjects: '프로젝트 동기화', unsync: '동기화 취소', exclude: '동기화 제외', setNcrDone: '부적합 처리완료', addUser: '사용자 추가', removeUser: '사용자 삭제', saveBoard: '기타 탭 글 저장', deleteBoard: '기타 탭 글 삭제', deleteRef: '참고자료 삭제' };
+  function opLabel(b) {
+    const p = b.projectId && state.data ? state.data.projects.find(x => x.id === b.projectId) : null; const mfg = b.track === 'mfg';
+    const st = b.stepNo && state.data ? ((mfg ? mfgDefs() : state.data.stepDefs) || [])[Number(b.stepNo) - 1] : null;
+    return [(mfg ? '제조 ' : '') + (ACTN[b.action] || b.action), p ? p.projectName : (b.projectName || b.name || ''), st ? `${b.stepNo}. ${st.name}` : ''].filter(Boolean).join(' · ');
+  }
+  const opText = (b) => (b.action === 'saveStep' ? [['상태', b.status], ['진행', b.progress], ['이슈', b.issue]] : b.action === 'saveSummary' ? [['진행', b.summaryProgress], ['이슈', b.summaryIssue]] : b.action === 'saveNote' ? [['', String(b.content || '').replace(/^<!--rt-->/, '').replace(/<br\s*\/?>|<\/div>/gi, '\n').replace(/<[^>]+>/g, '')]] : b.action === 'saveBoard' ? [['', b.content]]
+    : b.action === 'saveMeasure' ? (b.items || []).map(i => [`${i.stepNo}번`, `X1=${i.x1 || '-'} X2=${i.x2 || '-'}`]) : b.action === 'setSlot' ? [['', b.slot ? slotName(b.slot) : '미배치']] : []).filter(x => String(x[1] || '').trim()).map(x => (x[0] ? x[0] + ': ' : '') + x[1]).join('\n');
+  SQ = window.SaveQueue({
+    prefix: wsKey('track.pq') + (DEMO ? '.demo.' : '.'),
+    hasKey: (b) => !needKey(b.scope), askKey: (b) => askKey(b.scope), dropKey: (b) => SS.del(keyName(b.scope)),
+    label: opLabel, text: opText, onChange: () => syncLabel(),
+    async send(ops) {
+      const list = ops.map(op => Object.assign({}, op.body, { opId: op.opId, key: op.key || SS.get(keyName(op.body.scope)) || undefined }));
+      if (DEMO) return Demo.batch(list);
+      const j = await (await fetch(API, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ action: 'batch', ws: DEV ? 'dev' : undefined, ops: list }), redirect: 'follow' })).json();
+      if (!j.ok) throw new Error(j.error || '서버 오류');
+      return j;
+    },
+    onReply(j, done, bad) {
+      if (j.board && ETC.data) { ETC.data = { board: j.board.board || [], refs: j.board.refs || [] }; etcRedraw(); }
+      if (j.data) setServer(j.data); else { applied++; SQ.reload = true; }
+      if (ETC.data && state.tab === 'etc' && (j.board || bad.length)) renderEtc();
+      if (bad.length && state.openProjectId && !$('#overlay').hidden) render(); // the window goes back to the server value; the entered text stays in the failed list
+    },
+    onIdle() { if (SQ.reload) { SQ.reload = false; load(false); } },
+  });
+  function syncLabel() {
+    const el = $('#lastSync'), st = SQ && SQ.status();
+    el.classList.toggle('sq', !!st); el.dataset.sq = st ? st.cls : '';
+    el.textContent = st ? st.text : (DEMO ? '데모 모드 · ' : '') + '최종 동기화 ' + new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
+  }
+  $('#lastSync').addEventListener('click', () => SQ.open());
 
   // local appliers
   function applySlot(d, projectId, slot) {
@@ -312,14 +344,14 @@
     const occ = bySlot()[Number(slot)];
     if (occ && (!p || occ.id !== p.id)) {
       if (!confirm(`${slotName(slot)}에는 이미 "${occ.projectName}" 프로젝트가 배치되어 있습니다.\n\n기존 프로젝트를 미배치로 옮기고 배치할까요?`)) return { ok: false };
-      return { ok: true, force: true };
+      return { ok: true, force: true, occ: occ.id };
     }
     return { ok: true };
   }
   function setSlot(p, slot, after) {
     const c = checkSlot(slot, p);
     if (!c.ok) { render(); return false; }
-    mutate({ action: 'setSlot', projectId: p.id, slot: slot || '', force: !!c.force }, slot ? `${slotName(slot)}에 배치되었습니다` : '미배치로 변경되었습니다', d => applySlot(d, p.id, slot), after);
+    mutate({ action: 'setSlot', projectId: p.id, slot: slot || '', force: !!c.force, occ: c.occ }, slot ? `${slotName(slot)}에 배치되었습니다` : '미배치로 변경되었습니다', d => applySlot(d, p.id, slot), after);
     return true;
   }
 
@@ -331,15 +363,26 @@
   }
   // FAT 프로젝트 목록 범위: 'FAT' 이름의 첫 공정 ~ 마지막 측정 공정 (기본 3~6)
   const fatRange = () => { const d = (state.data && state.data.stepDefs) || []; const ms = d.filter(x => x.measure).map(x => x.no); if (!ms.length) return [3, 6]; const f = d.find(x => /FAT/i.test(x.name)); return [Math.min(f ? f.no : ms[0], ms[0]), Math.max(...ms)]; };
+  // only the open tab is drawn; the other tabs are drawn when they are opened (renderTabs)
+  function renderView() {
+    if (state.tab === 'board') { renderBoard(); fitPlan(); /* after stats are drawn (they move the plan down) */ }
+    else if (PM_TABS.includes(state.tab)) { renderProjects(); renderSync(); renderNcr(); } // the sub tabs show each other's counts
+  }
   function render(fromServer) {
     syncDefs();
     if (!state.data) return;
+    syncLabel();
+    // the open project window is on top: drawn first, the page behind it right after the screen has updated
+    // (server answers do not redraw it, so they never touch what is being typed)
+    const win = state.openProjectId && !$('#overlay').hidden;
+    if (!fromServer && win) { const p = findProject(state.openProjectId); if (p) openProj(p, true); else closeModal(); }
+    clearTimeout(render._t);
+    if (win && !fromServer) requestAnimationFrame(() => { clearTimeout(render._t); render._t = setTimeout(renderRest, 0); }); else renderRest();
+  }
+  function renderRest() {
+    renderTabs._t = state.tab;
     renderTabs();
-    renderBoard();
-    fitPlan(); // after stats are drawn (they move the plan down)
-    renderProjects();
-    renderSync();
-    renderNcr();
+    renderView();
     $('#projCnt').textContent = activeProjects().length || '';
     let dl = $('#userList'); if (!dl) { dl = document.createElement('datalist'); dl.id = 'userList'; document.body.appendChild(dl); }
     dl.innerHTML = ((state.data && state.data.users) || []).map(n => `<option value="${esc(n)}">`).join('');
@@ -353,17 +396,12 @@
       mfg: Object.values(bySlot()).map(p => ({ p, i: projectInfo(vpM(p)), q: projectInfo(p) }))
         .sort((a, b) => a.p.slot - b.p.slot).map(({ p, i, q }) => ({ name: p.projectName, label: `${slotName(p.slot)} · ${p.projectName} · ${i.cur ? `제조 ${i.cur.stepNo}. ${i.cur.stepName}` : `제조 완료${q.cur ? ` · 품질 ${q.cur.stepNo}. ${q.cur.stepName}` : ''}`}` })),
     });
-    syncLabel();
-    // re-render the open project only for local changes (server syncs must not wipe what the user is typing)
-    if (!fromServer && state.openProjectId && !$('#overlay').hidden) {
-      const p = findProject(state.openProjectId);
-      if (p) openProj(p, true); else closeModal();
-    }
   }
 
   // top groups: 대시보드 | 프로젝트 관리 (projects · sync · ncr) | FAT 테스트
   const PM_TABS = ['projects', 'sync', 'ncr'];
   function renderTabs() {
+    if (state.data && renderTabs._t !== state.tab) { renderTabs._t = state.tab; setTimeout(() => { if (state.tab !== 'board' || state.data) renderView(); }, 0); }
     const pm = PM_TABS.includes(state.tab);
     if (pm) LS.set('track.pmTab', state.tab);
     $$('.tab').forEach(t => t.classList.toggle('on', t.dataset.tab === state.tab || (t.dataset.tab === 'pm' && pm)));
@@ -691,7 +729,7 @@
       const content = rich ? '<!--rt-->' + html : plain;
       const style = n.style || '';
       closeModal();
-      mutate({ action: 'saveNote', id, content, style }, '기타사항이 저장되었습니다', (d, user) => {
+      mutate({ action: 'saveNote', id, content, style, prev: { content: String(n.content || '') } }, '기타사항이 저장되었습니다', (d, user) => {
         d.notes = d.notes || {}; d.notes[id] = { content, style, updatedAt: nowStr(), updatedBy: user };
       });
     });
@@ -945,23 +983,26 @@
     const tr = mfg ? 'mfg' : 'qa'; const at = p && (p.fatGr || {})[`${tr}|${no}|${k.toUpperCase()}`];
     return `<span class="mxw"><label class="mx"><span>${k.toUpperCase()}</span><input type="text" inputmode="decimal" data-mx="${no}" data-k="${k}" value="${esc(s[k] || '')}" placeholder="값"></label>${p ? `<button type="button" class="btn ghost gbtn" data-graph="${tr}|${no}|${k.toUpperCase()}" ${at ? '' : 'disabled'} title="${at ? `업로드된 FAT 그래프 보기 (${esc(at)})` : 'FAT 테스트 탭에서 측정값을 업로드하면 그래프가 저장됩니다'}">그래프 확인</button>` : ''}</span>`;
   }).join('');
+  const prevMeas = (s) => ({ x1: String(s.x1 || ''), x2: String(s.x2 || ''), vib: String(s.vib || '') });
   // changed measurement values in the open project window -> [{stepNo, x1, x2}]
   function measChanges(p, onlyNo, mfg) {
+    const win = FORM.raw && FORM.pid === p.id && FORM.track === (mfg ? 'mfg' : 'qa');
     return measDefs().filter(d => !onlyNo || d.no === onlyNo).map(d => {
-      const s = measSrc(p, d.no, mfg);
+      const s = win ? FORM.raw.meas[d.no] : measSrc(p, d.no, mfg);
       if (isVib(d.no)) { // LONG/LEFT, SHORT/RIGHT inputs; file label kept only while the value is unchanged
         const ov = vibOf(s); const nv = { x1: {}, x2: {} }; let ch = false;
         ['x1', 'x2'].forEach(h => VK.forEach(([x]) => { const el = $(`#mBody [data-mx="${d.no}"][data-k="${h}${x}"]`); const v = el ? el.value.trim() : ov[h][x].v; if (v !== ov[h][x].v) ch = true; nv[h][x] = { v, f: v === ov[h][x].v ? ov[h][x].f : '' }; }));
         if (!ch) return null;
         const xv = h => vibHMax(nv[h]) || (vibAny(ov[h]) ? '' : String(s[h] || ''));
-        return { stepNo: d.no, x1: xv('x1'), x2: xv('x2'), vib: nv, old: null };
+        return { stepNo: d.no, x1: xv('x1'), x2: xv('x2'), vib: nv, prev: prevMeas(s) };
       }
       const get = k => { const el = $(`#mBody [data-mx="${d.no}"][data-k="${k}"]`); return el ? el.value.trim() : String(s[k] || ''); };
-      return { stepNo: d.no, x1: get('x1'), x2: get('x2'), old: [String(s.x1 || ''), String(s.x2 || '')] };
-    }).filter(m => m && (m.vib || m.x1 !== m.old[0] || m.x2 !== m.old[1])).map(m => (m.vib ? { stepNo: m.stepNo, x1: m.x1, x2: m.x2, vib: m.vib } : { stepNo: m.stepNo, x1: m.x1, x2: m.x2 }));
+      return { stepNo: d.no, x1: get('x1'), x2: get('x2'), prev: prevMeas(s) };
+    }).filter(m => m && (m.vib || m.x1 !== m.prev.x1 || m.x2 !== m.prev.x2));
   }
   // key = one-time password (FAT 업로드) — not stored
   function saveMeas(pid, items, msg, mfg, key) {
+    if (FORM.pid === pid && FORM.track === (mfg ? 'mfg' : 'qa')) formSaved(ofMeas(items.map(i => i.stepNo)));
     const body = { action: 'saveMeasure', projectId: pid, items, track: mfg ? 'mfg' : 'qa' }; if (key) body.key = key;
     return mutate(body, msg, (d, user) => {
       const p = byId(d, pid); if (!p) return;
@@ -990,12 +1031,13 @@
       const dl = $('#gvDl', box); dl.href = src; dl.download = r.name || 'fat-graph.png'; dl.hidden = false;
     } catch (e) { $('.gv-b', box).innerHTML = `<div class="empty-msg">${esc(e.message)}</div>`; }
   }
+  const ncNo = (no) => { const m = String(no || '').match(/^(20\d{2})-(\d+)/); return m ? Number(m[1]) * 1e6 + Number(m[2]) : 2026e6 + (Number(no) || 0); }; // 2027년부터 '2027-12'
   // nonconformance history of one project (compact = per 불량(소분류) chips, detail list on demand)
   const NX = { pid: null, open: false, defect: '' };
   function ncrBoxHTML(p) {
     if (NX.pid !== p.id) { NX.pid = p.id; NX.open = false; NX.defect = ''; }
     const key = ncNorm(p.projectName);
-    const rows = ncrRows().filter(r => ncNorm(r.project) === key).sort((a, b) => (Number(b.no) || 0) - (Number(a.no) || 0));
+    const rows = ncrRows().filter(r => ncNorm(r.project) === key).sort((a, b) => ncNo(b.no) - ncNo(a.no));
     const open = rows.filter(r => !r.done).length;
     const g = {}; rows.forEach(r => { const k = String(r.defect || '').trim() || '(미분류)'; (g[k] = g[k] || { n: 0, o: 0 }).n++; if (!r.done) g[k].o++; });
     const keys = Object.keys(g).sort((a, b) => g[b].n - g[a].n || a.localeCompare(b, 'ko'));
@@ -1015,7 +1057,7 @@
   const ckVal = (el) => { const r = el.querySelector('[data-checks]'); return r ? [...r.querySelectorAll('input:checked')].map(x => x.value).join(',') : undefined; };
   // step panels (품질 + 제조 share the markup; 제조 has no file/measure/check fields)
   function stepsHTML(steps, i, mfg, proj) {
-    return (steps || []).map(s => {
+    stepsHTML.list = (steps || []).map(s => {
       const no = Number(s.stepNo);
       const isFile = !mfg && (s.fileRequired === true || String(s.fileRequired).toUpperCase() === 'TRUE');
       const isMeasure = (n) => !mfg && isMeasureQ(n);
@@ -1051,7 +1093,24 @@
           </div>
         </div>
       </div>`;
-    }).join('');
+    });
+    return stepsHTML.list.join('');
+  }
+  // draw the window; on a redraw of the same window only the steps that changed are replaced (fast, and the others keep caret and text)
+  // returns null (all new) or the set of step numbers that were left alone
+  function drawWindow(body, html, key, redraw) {
+    const list = stepsHTML.list, w = body._w, box = body.querySelector('.steps');
+    if (redraw && w && w.key === key && box && w.list.length === list.length && box.children.length === list.length) {
+      const t = document.createElement('div'); t.innerHTML = html.replace(list.join(''), '');
+      const same = new Set();
+      const news = [...t.children], olds = [...body.children];
+      if (news.length === olds.length) {
+        olds.forEach((el, k) => { if (el !== box) el.replaceWith(news[k]); });
+        list.forEach((h, k) => { const el = box.children[k]; if (h === w.list[k]) { same.add(el.dataset.step); return; } const d = document.createElement('div'); d.innerHTML = h; el.replaceWith(d.firstElementChild); });
+        body._w = { key, list }; return same;
+      }
+    }
+    body.innerHTML = html; body._w = { key, list }; return null;
   }
   // 진행사항/이슈사항 요약 fields + FAT 측정값 box (품질 and 제조 windows share the markup; ids are unique per open window)
   const sumFieldsHTML = (i) => `<label class="f"><span>진행사항 요약 <span class="autotag ${i.manualProg ? 'man' : ''}">${i.manualProg ? '직접 작성' : '자동 초안'}</span></span><div class="in rta r3" contenteditable="true" role="textbox" aria-multiline="true" aria-label="진행사항 요약" id="sumProg" data-auto="${esc(i.autoProg)}" data-ph="진행 요약">${md2html(i.prog)}</div></label>
@@ -1066,13 +1125,14 @@
     const scroll = keepScroll ? body.scrollTop : 0;
     const i = projectInfo(p);
     const active = p.state === 'active';
+    const typed = keepScroll ? formTake(p, 'qa') : null;
     state.openProjectId = p.id; state.openTrack = 'qa';
     if (state.openStep == null && i.cur) state.openStep = Number(i.cur.stepNo);
     $('#mSlot').textContent = `${active ? (p.slot ? slotName(p.slot) + ' 배치' : '미배치') : '출하완료'} · ${i.done}/${i.total} 완료`;
     $('#mTitle').textContent = p.projectName;
     const steps = stepsHTML(p.steps, i, false, p);
 
-    body.innerHTML = `
+    const same = drawWindow(body, `
       <div class="box">
         <div class="grid3 sumgrid">
           <label class="f">배치${active ? `<select class="in" id="mSlotSel">${slotOptions(p.slot, p)}</select>${DEV && p.slot ? '<button type="button" class="btn" id="mUnslot" style="margin-top:6px">배치 해제</button>' : ''}` : `<input type="text" value="출하완료" disabled>`}</label>
@@ -1094,7 +1154,8 @@
           <button class="btn" id="editBtn">프로젝트명 수정</button>
         </div>
         ${active ? '<button class="btn" id="shipBtn">출하 완료</button>' : '<button class="btn" id="restoreBtn">진행중으로 복원</button>'}
-      </div>`;
+      </div>`, 'qa' + p.id, !!typed);
+    formPut(p, 'qa', typed, same);
     if (!keepScroll) openModal(false);
     $('#mSave').hidden = false;
     body.scrollTop = scroll;
@@ -1106,11 +1167,13 @@
     const scroll = keepScroll ? body.scrollTop : 0;
     const v = vpM(p); const i = projectInfo(v);
     const active = p.state === 'active';
+    const typed = keepScroll ? formTake(p, 'mfg') : null;
     state.openProjectId = p.id; state.openTrack = 'mfg';
     if (state.openStep == null && i.cur) state.openStep = Number(i.cur.stepNo);
     $('#mSlot').textContent = `제조 · ${active ? (p.slot ? slotName(p.slot) + ' 배치' : '미배치') : '출하완료'} · ${i.done}/${i.total} 완료`;
     $('#mTitle').textContent = p.projectName;
-    body.innerHTML = `
+    const steps = stepsHTML(v.steps, i, true);
+    const same = drawWindow(body, `
       <div class="box">
         <div class="grid3 sumgrid">
           <div class="mfg-left"><label class="f">배치${active ? `<select class="in" id="mSlotSel">${slotOptions(p.slot, p, false, true)}</select>` : `<input type="text" value="출하완료" disabled>`}</label>
@@ -1126,7 +1189,8 @@
       </div>
       ${ncrBoxHTML(p)}
       <div class="section-t">제조 공정 <span class="hint">공정을 눌러 상세 입력</span></div>
-      <div class="steps">${stepsHTML(v.steps, i, true)}</div>`;
+      <div class="steps">${steps}</div>`, 'mfg' + p.id, !!typed);
+    formPut(p, 'mfg', typed, same);
     if (!keepScroll) openModal(false);
     $('#mSave').hidden = !active;
     body.scrollTop = scroll;
@@ -1161,6 +1225,64 @@
     $('#mSave').hidden = true;
     body.scrollTop = scroll;
   }
+  // ---- entries in the open project window ----
+  // FORM.raw = stored values when the window was drawn (sent as prev, so the server never overwrites someone else's newer value),
+  // FORM.shown = what the fields showed then. A field that differs from it is "typed but not saved" and survives a redraw.
+  const FORM = { pid: null, track: '', raw: null, shown: {} };
+  const SF = ['status', 'startDate', 'endDate', 'owner', 'progress', 'issue'];
+  function formFields() { // key -> { v, el, type }
+    const o = {};
+    $$('#mBody .st[data-step]').forEach(el => {
+      const no = el.dataset.step; const on = el.querySelector('.seg-ctl button.on');
+      o[no + '.status'] = { v: on ? on.dataset.v : '', el, type: 'seg' };
+      SF.slice(1).forEach(k => { const f = el.querySelector(`[name=${k}]`); if (f) o[no + '.' + k] = { v: fieldVal(f), el: f }; });
+      const ck = ckVal(el); if (ck !== undefined) o[no + '.checks'] = { v: ck, el, type: 'ck' };
+    });
+    ['sumProg', 'sumIssue'].forEach(k => { const f = $('#' + k); if (f) o[k] = { v: fieldVal(f), el: f }; });
+    $$('#mBody [data-mx]').forEach(f => { o['m.' + f.dataset.mx + '.' + f.dataset.k] = { v: f.value, el: f, type: 'mx' }; });
+    return o;
+  }
+  const formDirty = () => { const cur = formFields(); return Object.keys(cur).filter(k => FORM.shown[k] !== undefined && cur[k].v !== FORM.shown[k]).map(k => ({ k, v: cur[k].v, html: cur[k].el.isContentEditable ? cur[k].el.innerHTML : null })); };
+  const formSaved = (test) => { const cur = formFields(); Object.keys(cur).forEach(k => { if (test(k)) FORM.shown[k] = cur[k].v; }); }; // these entries are being saved now
+  function formTake(p, track) { // before a redraw of the same window
+    return FORM.pid === p.id && FORM.track === track && !$('#overlay').hidden && $('#mBody .st') ? { dirty: formDirty(), raw: FORM.raw, shown: FORM.shown } : null;
+  }
+  function formPut(p, track, old, same) { // after the draw; same = steps whose fields were left as they are
+    const pick = (l) => Object.fromEntries((l || []).map(s => [Number(s.stepNo), Object.assign({}, s)]));
+    const mfg = track === 'mfg';
+    FORM.pid = p.id; FORM.track = track;
+    FORM.raw = { steps: pick(mfg ? p.mfg : p.steps), prog: String((mfg ? p.mfgSumProg : p.summaryProgress) || ''), issue: String((mfg ? p.mfgSumIssue : p.summaryIssue) || ''), meas: Object.fromEntries(measDefs().map(d => { const m = measSrc(p, d.no, mfg); return [d.no, { x1: String(m.x1 || ''), x2: String(m.x2 || ''), vib: String(m.vib || '') }]; })) };
+    const f = formFields(); const kept = (k) => { const m = same && k.match(/^(\d+)\./); return !!m && same.has(m[1]); };
+    FORM.shown = {}; Object.keys(f).forEach(k => { FORM.shown[k] = kept(k) ? old.shown[k] : f[k].v; });
+    if (!old) return;
+    if (same) same.forEach(no => { if (old.raw.steps[no]) FORM.raw.steps[no] = old.raw.steps[no]; });
+    old.dirty.forEach(d => {
+      const x = f[d.k]; if (!x || kept(d.k)) return;
+      if (x.type === 'seg') x.el.querySelectorAll('.seg-ctl button').forEach(b => b.classList.toggle('on', b.dataset.v === d.v));
+      else if (x.type === 'ck') x.el.querySelectorAll('[data-checks] input').forEach(i => { i.checked = d.v.split(',').includes(i.value); });
+      else if (d.html !== null) x.el.innerHTML = d.html;
+      else if (x.type === 'mx') $$(`#mBody [data-mx="${x.el.dataset.mx}"][data-k="${x.el.dataset.k}"]`).forEach(i => { i.value = d.v; });
+      else x.el.value = d.v;
+      // the value this entry started from stays the comparison base
+      const m = d.k.match(/^(\d+)\.(\w+)$/), mm = d.k.match(/^m\.(\d+)\./);
+      if (m && FORM.raw.steps[m[1]] && old.raw.steps[m[1]]) FORM.raw.steps[m[1]][m[2]] = old.raw.steps[m[1]][m[2]];
+      else if (mm && old.raw.meas[mm[1]]) FORM.raw.meas[mm[1]] = old.raw.meas[mm[1]];
+      else if (d.k === 'sumProg') FORM.raw.prog = old.raw.prog; else if (d.k === 'sumIssue') FORM.raw.issue = old.raw.issue;
+    });
+  }
+  // one step as entered: untouched fields keep the stored text exactly
+  function formStep(no) {
+    const cur = formFields(), raw = (FORM.raw && FORM.raw.steps[no]) || {}; const f = {}, prev = {}; let ch = false;
+    SF.concat('checks').forEach(k => { const c = cur[no + '.' + k]; if (!c) return; const r = String(raw[k] ?? ''); prev[k] = r; const d = c.v !== FORM.shown[no + '.' + k]; if (d) ch = true; f[k] = d ? c.v : r; });
+    return { f, prev, changed: ch };
+  }
+  function formSum() { // unchanged auto draft -> stays automatic (stored empty)
+    const one = (k, raw) => { const el = $('#' + k); if (!el) return raw; if (fieldVal(el) === FORM.shown[k]) return raw; const v = fieldVal(el).trim(); return v === String(el.dataset.auto || '').trim() ? '' : v; };
+    const p = one('sumProg', FORM.raw.prog), i = one('sumIssue', FORM.raw.issue);
+    return { p, i, prev: { summaryProgress: FORM.raw.prog, summaryIssue: FORM.raw.issue }, changed: p.trim() !== FORM.raw.prog.trim() || i.trim() !== FORM.raw.issue.trim() };
+  }
+  const ofStep = (no) => (k) => k.startsWith(no + '.'), ofSum = (k) => k === 'sumProg' || k === 'sumIssue', ofMeas = (nos) => (k) => { const m = k.match(/^m\.(\d+)\./); return !!m && (!nos || nos.includes(Number(m[1]))); };
+
   // open a project in the window that matches the current dashboard
   function openProj(p, keepScroll) {
     if (!p) return;
@@ -1227,8 +1349,9 @@
       const start = Number($('#regStart').value) || 1;
       const c = checkSlot(slot, fakeProj(start));
       if (!c.ok) return;
-      const tmp = 'tmp-' + Date.now();
-      mutate({ action: 'createProject', projectName: name, slot, startStep: start, force: !!c.force, _tmp: tmp }, '등록되었습니다', (d, user) => {
+      const tmp = newPid();
+      mutate({ action: 'createProject', projectName: name, slot, startStep: start, force: !!c.force, occ: c.occ, cid: tmp }, '등록되었습니다', (d, user) => {
+        if (byId(d, tmp)) return;
         if (slot) d.projects.forEach(x => { if (x.state === 'active' && Number(x.slot) === Number(slot)) x.slot = null; });
         d.projects.push({
           id: tmp, slot: slot && start < d.stepDefs.length ? Number(slot) : null, projectName: name, state: start >= d.stepDefs.length ? 'shipped' : 'active', summaryProgress: '', summaryIssue: '',
@@ -1239,7 +1362,7 @@
     });
     draw();
     loadNames(false).then(draw).catch(err => { if (!state.names) $('#list').innerHTML = `<div class="none">목록을 불러오지 못했습니다: ${esc(err.message)}</div>`; });
-    setTimeout(() => $('#q').focus(), 60);
+    setTimeout(() => { const q = $('#q'); if (q) q.focus(); }, 60);
   }
 
   // 개발: one window for 등록 · 빈 칸 배치 · 이름 수정 — registered(미배치) + whole BACKLOG (every year) + typed name
@@ -1320,8 +1443,9 @@
       }
       const start = Number($('#regStart').value) || 1, c = checkSlot(slot, fakeProj(start));
       if (!c.ok) return;
-      const tmp = 'tmp-' + Date.now(), last = start >= state.data.stepDefs.length;
-      mutate({ action: 'createProject', projectName: name, slot, startStep: start, force: !!c.force, _tmp: tmp }, slot && !last ? `${slotName(slot)}에 배치되었습니다` : '등록되었습니다', (d, user) => {
+      const tmp = newPid(), last = start >= state.data.stepDefs.length;
+      mutate({ action: 'createProject', projectName: name, slot, startStep: start, force: !!c.force, occ: c.occ, cid: tmp }, slot && !last ? `${slotName(slot)}에 배치되었습니다` : '등록되었습니다', (d, user) => {
+        if (byId(d, tmp)) return;
         if (slot && !last) d.projects.forEach(x => { if (x.state === 'active' && Number(x.slot) === Number(slot)) x.slot = null; });
         d.projects.push({
           id: tmp, slot: slot && !last ? Number(slot) : null, projectName: name, state: last ? 'shipped' : 'active', summaryProgress: '', summaryIssue: '',
@@ -1559,22 +1683,22 @@
     list = list.filter(r => r.s.k === 'wait');
     if (!list.length) { toast('동기화할 대기 건이 없습니다', true); return; }
     if ((label !== '선택 동기화' || list.length > 1) && !confirm(`${label}: 대기 ${list.length}건을 프로젝트 관리 탭에 등록할까요?`)) return;
-    const items = list.map(r => ({ name: r.name, startStep: Number(SY.start[r.name] || 1), slot: SY.slot[r.name] || '' }));
-    mutate({ action: 'syncProjects', items }, `${items.length}건 동기화되었습니다`, (d, user) => {
+    const items = list.map(r => ({ name: r.name, startStep: Number(SY.start[r.name] || 1), slot: SY.slot[r.name] || '', cid: newPid() }));
+    mutate({ action: 'syncProjects', items }, `${items.length}건 동기화되었습니다`, (d, user, re) => {
       const occ = {}; d.projects.forEach(x => { if (x.state === 'active' && x.slot) occ[Number(x.slot)] = true; });
-      items.forEach((it, k) => {
+      items.forEach((it) => {
         if (d.projects.some(x => x.state !== 'removed' && x.projectName === it.name)) return;
         let slot = it.slot ? Number(it.slot) : null;
         if (slot && (occ[slot] || (isPack(slot) && it.startStep < PACK_MIN_STEP))) slot = null;
         if (slot) occ[slot] = true;
         d.projects.push({
-          id: 'T' + Date.now() + '_' + k, slot: it.startStep >= d.stepDefs.length ? null : slot, projectName: it.name, state: it.startStep >= d.stepDefs.length ? 'shipped' : 'active', summaryProgress: '', summaryIssue: '',
+          id: it.cid, slot: it.startStep >= d.stepDefs.length ? null : slot, projectName: it.name, state: it.startStep >= d.stepDefs.length ? 'shipped' : 'active', summaryProgress: '', summaryIssue: '',
           createdAt: nowStr(), createdBy: user, updatedAt: nowStr(), updatedBy: user,
           steps: (d.stepDefs || []).map(s => ({ stepNo: s.no, stepName: s.name, status: startDone(s.no, it.startStep, d.stepDefs.length) ? '완료' : '대기', startDate: '', endDate: '', owner: '', progress: '', issue: '', fileRequired: s.file, fileCount: '', fileCheckedAt: '', updatedAt: '', updatedBy: '' })),
         });
-        delete SY.start[it.name]; delete SY.slot[it.name]; SY.sel.delete(it.name);
+        if (!re) { delete SY.start[it.name]; delete SY.slot[it.name]; SY.sel.delete(it.name); }
       });
-      SY.hist = null;
+      if (!re) SY.hist = null;
     });
   }
   function doUnsync(list) {
@@ -1582,17 +1706,17 @@
     if (!ps.length) return;
     if (!confirm(`선택한 ${ps.length}건의 동기화를 취소할까요?\n\n프로젝트 관리 탭·진행현황에서 삭제되고(배치 해제) 목록은 '대기'로 돌아갑니다.\n입력한 공정 기록은 DB 시트와 변경 이력에 남습니다.`)) return;
     const ids = ps.map(p => p.id);
-    mutate({ action: 'unsync', projectIds: ids }, `${ids.length}건 동기화를 취소했습니다`, d => {
+    mutate({ action: 'unsync', projectIds: ids }, `${ids.length}건 동기화를 취소했습니다`, (d, u, re) => {
       d.projects = d.projects.filter(p => !ids.includes(p.id));
-      SY.sel.clear(); SY.hist = null;
+      if (!re) { SY.sel.clear(); SY.hist = null; }
     });
   }
   function doExclude(list, on) {
     const names = list.filter(r => r.s.k === (on ? 'wait' : 'ex')).map(r => r.name);
     if (!names.length) return;
-    mutate({ action: 'exclude', names, on }, on ? `${names.length}건을 제외했습니다` : `${names.length}건 제외를 해제했습니다`, d => {
+    mutate({ action: 'exclude', names, on }, on ? `${names.length}건을 제외했습니다` : `${names.length}건 제외를 해제했습니다`, (d, u, re) => {
       const s = new Set(d.syncExcluded || []); names.forEach(n => (on ? s.add(n) : s.delete(n))); d.syncExcluded = [...s];
-      SY.sel.clear(); SY.hist = null;
+      if (!re) { SY.sel.clear(); SY.hist = null; }
     });
   }
 
@@ -1634,7 +1758,7 @@
     const nf = Object.keys(NC.cf).filter(f => NC.cf[f]).length;
     $('#nReset').hidden = !(nf || NC.q || NC.group);
     $('#nMeta').textContent = state.data.ncrSyncedAt ? '최근 동기화 ' + state.data.ncrSyncedAt : '아직 동기화하지 않았습니다';
-    const list = all.filter(r => ncPass(r)).sort((a, b) => (Number(b.no) || 0) - (Number(a.no) || 0));
+    const list = all.filter(r => ncPass(r)).sort((a, b) => ncNo(b.no) - ncNo(a.no));
     const th = NCOLS.map(([f, l, flt]) => `<th class="nh-${f} ${NC.cf[f] ? 'flt' : ''}">${flt ? `<button class="nc-th" data-ncf="${f}" title="${esc(l)} 필터">${esc(l)}<i>▾</i></button>` : esc(l)}</th>`).join('');
     const tr = (r) => `<tr class="nohover ${r.done ? 'done' : ''} ${r.shipped ? 'shipr' : ''}">
       <td class="nc-sh">${r.shipped ? '<span class="nc-ship">장비출하</span>' : ''}</td>
@@ -1692,15 +1816,15 @@
     if (needKey()) { if (await askKey()) ncSync(); return; }
     const btn = $('#nSync'); NC.busy = true; btn.disabled = true; btn.lastChild.textContent = '동기화 중…';
     const user = getUser();
-    state.queue = state.queue.then(async () => {
+    (async () => {
       try {
         const j = await apiPost({ action: 'syncNcr', user });
-        state.data = j; render(true);
+        setServer(j);
         const r = j.ncrResult || {};
         toast(`부적합 동기화 완료 · 신규 ${r.added || 0}건${r.filled ? ` · 변경 반영 ${r.filled}건` : ''}`);
       } catch (e) { toast('동기화 실패: ' + e.message, true); }
       NC.busy = false; btn.disabled = false; btn.lastChild.textContent = '동기화';
-    });
+    })();
   });
 
   // ===================== Events =====================
@@ -1752,7 +1876,7 @@
       const content = inp.value.trim(); const id = 'loc:' + n;
       closeModal();
       if (content === cur) return;
-      mutate({ action: 'saveNote', id, content }, '장비 위치가 저장되었습니다', (d, user) => { d.notes = d.notes || {}; d.notes[id] = { content, style: '', updatedAt: nowStr(), updatedBy: user }; });
+      mutate({ action: 'saveNote', id, content, prev: { content: cur } }, '장비 위치가 저장되었습니다', (d, user) => { d.notes = d.notes || {}; d.notes[id] = { content, style: '', updatedAt: nowStr(), updatedBy: user }; });
     };
     $('#locSave').addEventListener('click', save);
     inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); save(); } });
@@ -1869,18 +1993,18 @@
     if ($('#bulkTrack') && $('#bulkTrack').value === 'mfg') {
       const md = mfgDefs()[n - 1]; const all = n > mfgDefs().length;
       if (!confirm(`선택한 ${ids.length}건의 제조 공정을 '${all ? '제조 전 공정 완료' : n + '. ' + md.name}'(으)로 맞출까요?\n\n${all ? '제조 공정이 모두 완료 처리됩니다.' : n + '번 이전 제조 공정은 완료 처리되고, 기존 완료 기록은 유지됩니다.'}`)) return;
-      mutate({ action: 'bulkSkipTo', projectIds: ids, stepNo: n, track: 'mfg' }, `${ids.length}건 제조 공정 적용되었습니다`, d => {
+      mutate({ action: 'bulkSkipTo', projectIds: ids, stepNo: n, track: 'mfg' }, `${ids.length}건 제조 공정 적용되었습니다`, (d, u, re) => {
         ids.forEach(id => { const p = byId(d, id); if (p) { applySkipLocal(p, n, true); p.updatedAt = nowStr(); } });
-        state.psel.clear();
+        if (!re) state.psel.clear();
       });
       return;
     }
     const def = (state.data.stepDefs || [])[n - 1] || {};
     const last = n >= (state.data.stepDefs || []).length;
     if (!confirm(`선택한 ${ids.length}건의 현재 공정을 '${n}. ${def.name}'(으)로 맞출까요?\n\n${last ? '출하완료: 전 공정이 완료 처리되고 출하완료 목록으로 이동합니다 (배치 해제).' : n + '번 이전 공정은 완료 처리되고, 기존 완료 기록은 유지됩니다.'}`)) return;
-    mutate({ action: 'bulkSkipTo', projectIds: ids, stepNo: n }, `${ids.length}건 적용되었습니다`, d => {
+    mutate({ action: 'bulkSkipTo', projectIds: ids, stepNo: n }, `${ids.length}건 적용되었습니다`, (d, u, re) => {
       ids.forEach(id => { const p = byId(d, id); if (p) { applySkipLocal(p, n); p.updatedAt = nowStr(); } });
-      state.psel.clear();
+      if (!re) state.psel.clear();
     });
   }
 
@@ -1888,8 +2012,9 @@
   // modals close only with the X button (no backdrop click / Escape)
   $('#mSave').addEventListener('click', saveAll);
   // 진행/이슈 요약 저장 (mfg = 제조 요약, 제조 비밀번호)
-  function saveSum(pid, sp, si, msg, mfg) {
-    return mutate(Object.assign({ action: 'saveSummary', projectId: pid, summaryProgress: sp, summaryIssue: si }, mfg ? { track: 'mfg' } : {}), msg, d => {
+  function saveSum(pid, sp, si, msg, mfg, prev) {
+    formSaved(ofSum);
+    return mutate(Object.assign({ action: 'saveSummary', projectId: pid, summaryProgress: sp, summaryIssue: si, prev }, mfg ? { track: 'mfg' } : {}), msg, d => {
       const p = byId(d, pid); if (!p) return;
       if (mfg) { p.mfgSumProg = sp; p.mfgSumIssue = si; } else { p.summaryProgress = sp; p.summaryIssue = si; }
     });
@@ -1902,28 +2027,25 @@
     const mfg = state.openTrack === 'mfg';
     if (state.openTrack === 'all') return;
     const jobs = [];
-    const keep = (el) => { const v = fieldVal(el).trim(); return v === String(el.dataset.auto || '').trim() ? '' : v; };
-    const sp = $('#sumProg') ? keep($('#sumProg')) : '', si = $('#sumIssue') ? keep($('#sumIssue')) : '';
-    const curSp = String((mfg ? p.mfgSumProg : p.summaryProgress) || '').trim(), curSi = String((mfg ? p.mfgSumIssue : p.summaryIssue) || '').trim();
-    if ($('#sumProg') && (sp !== curSp || si !== curSi)) jobs.push(() => saveSum(pid, sp, si, null, mfg));
-    $$('#mBody .st[data-step]').forEach(el => {
-      const no = Number(el.dataset.step); const s = ((mfg ? p.mfg : p.steps) || []).find(x => Number(x.stepNo) === no); if (!s) return;
-      const v = n => fieldVal(el.querySelector(`[name=${n}]`));
-      const on = el.querySelector('.seg-ctl button.on');
-      const f = { status: on ? on.dataset.v : s.status, startDate: v('startDate'), endDate: v('endDate'), owner: v('owner'), progress: v('progress'), issue: v('issue') };
-      const ck = mfg ? undefined : ckVal(el); if (ck !== undefined) f.checks = ck;
-      if (!Object.keys(f).some(k => String(f[k] || '').trim() !== String(s[k] || '').trim())) return;
-      if (!String(f.owner || '').trim()) f.owner = LS.get('track.user') || ''; // 담당자 비어 있으면 작성자
-      jobs.push(() => mutate(Object.assign({ action: 'saveStep', projectId: pid, stepNo: no }, mfg ? { track: 'mfg' } : {}, f), null, (d, user) => {
-        const x = byId(d, pid); if (!x) return;
-        const st = (mfg ? x.mfg : x.steps).find(y => Number(y.stepNo) === no); if (!st) return; Object.assign(st, f, { updatedAt: nowStr(), updatedBy: user });
-        x.updatedAt = nowStr();
-      }));
-    });
+    const sum = formSum(); if (sum.changed) jobs.push(() => saveSum(pid, sum.p, sum.i, null, mfg, sum.prev));
+    $$('#mBody .st[data-step]').forEach(el => { const no = Number(el.dataset.step); const x = formStep(no); if (x.changed) jobs.push(() => saveStep(pid, no, x, mfg, null)); });
     const mi = measChanges(p, 0, mfg); if (mi.length) jobs.push(() => saveMeas(pid, mi, null, mfg));
     if (!jobs.length) { toast('변경 사항이 없습니다'); return; }
-    jobs.forEach(j => j());
+    getUser();
+    formSaved(() => true);
+    mutate.hold = true; try { jobs.forEach(j => j()); } finally { mutate.hold = false; } // drawn once, sent together
+    render();
     toast(`저장되었습니다 (${jobs.length}건)`);
+  }
+  function saveStep(pid, no, x, mfg, msg) {
+    const f = x.f; const auto = !String(f.owner || '').trim(); if (auto) f.owner = getUser(); // 담당자 비어 있으면 작성자
+    if (!f.status) f.status = '대기';
+    formSaved(ofStep(no));
+    return mutate(Object.assign({ action: 'saveStep', projectId: pid, stepNo: no, prev: x.prev }, auto ? { autoOwner: 1 } : {}, mfg ? { track: 'mfg' } : {}, f), msg, (d, user) => {
+      const p = byId(d, pid); if (!p) return;
+      const s = ((mfg ? p.mfg : p.steps) || []).find(y => Number(y.stepNo) === no); if (!s) return;
+      Object.assign(s, f, { updatedAt: nowStr(), updatedBy: user }); p.updatedAt = nowStr();
+    });
   }
 
   // textareas grow with their text (CSS field-sizing where supported; JS fallback for older browsers)
@@ -1975,20 +2097,9 @@
     }
     const save = t.closest('[data-save]');
     if (save) {
-      const no = Number(save.dataset.save); const el = save.closest('.st');
-      const v = n => fieldVal(el.querySelector(`[name=${n}]`));
-      const on = el.querySelector('.seg-ctl button.on');
-      const f = { status: on ? on.dataset.v : '대기', startDate: v('startDate'), endDate: v('endDate'), owner: v('owner'), progress: v('progress'), issue: v('issue') };
-      if (!String(f.owner || '').trim()) f.owner = getUser(); // 담당자 비어 있으면 작성자
-      const mfg = state.openTrack === 'mfg';
-      const ck = mfg ? undefined : ckVal(el); if (ck !== undefined) f.checks = ck;
-      const pid = state.openProjectId;
-      const mi = !mfg && isMeasure(no) ? measChanges(findProject(pid), no) : [];
-      mutate(Object.assign({ action: 'saveStep', projectId: pid, stepNo: no }, mfg ? { track: 'mfg' } : {}, f), '저장되었습니다', (d, user) => {
-        const p = byId(d, pid); if (!p) return;
-        const s = (mfg ? p.mfg : p.steps).find(x => Number(x.stepNo) === no); if (!s) return; Object.assign(s, f, { updatedAt: nowStr(), updatedBy: user });
-        p.updatedAt = nowStr();
-      });
+      const no = Number(save.dataset.save), mfg = state.openTrack === 'mfg', pid = state.openProjectId;
+      const x = formStep(no), mi = !mfg && isMeasure(no) ? measChanges(findProject(pid), no) : [];
+      mutate.hold = !!mi.length; saveStep(pid, no, x, mfg, '저장되었습니다'); mutate.hold = false;
       if (mi.length) saveMeas(pid, mi, null);
       return;
     }
@@ -1998,12 +2109,8 @@
     const pid = state.openProjectId;
     const winMfg = state.openTrack === 'mfg';
     if (id === 'saveMeas') { const mi = measChanges(findProject(pid), 0, winMfg); if (!mi.length) toast('변경된 측정값이 없습니다'); else saveMeas(pid, mi, '측정값이 저장되었습니다', winMfg); return; }
-    if (id === 'autoSum') saveSum(pid, '', '', '자동 초안으로 바꿨습니다', winMfg);
-    if (id === 'saveSum') {
-      // unchanged auto draft -> keep it automatic (store empty)
-      const keep = (el) => { const v = fieldVal(el).trim(); return v === String(el.dataset.auto || '').trim() ? '' : v; };
-      saveSum(pid, keep($('#sumProg')), keep($('#sumIssue')), '요약이 저장되었습니다', winMfg);
-    }
+    if (id === 'autoSum') saveSum(pid, '', '', '자동 초안으로 바꿨습니다', winMfg, formSum().prev);
+    if (id === 'saveSum') { const x = formSum(); saveSum(pid, x.p, x.i, '요약이 저장되었습니다', winMfg, x.prev); }
     if (id === 'shipBtn' && confirm('출하 완료 처리할까요?\n배치 칸은 비워지고, 기록은 프로젝트 관리 탭의 [출하완료]에 보관됩니다.')) {
       mutate({ action: 'release', projectId: pid, state: 'shipped' }, '출하 완료 처리되었습니다', d => {
         const p = byId(d, pid); if (p) { p.state = 'shipped'; p.slot = null; }
@@ -2011,18 +2118,18 @@
     }
     if (id === 'mSkipBtn') {
       const n = Number($('#mSkipSel').value);
-      mutate({ action: 'skipTo', projectId: pid, stepNo: n, track: 'mfg' }, n > mfgDefs().length ? '제조 전 공정 완료 처리했습니다' : `제조 ${n}번 공정부터 진행합니다 (이전 공정 완료 처리)`, d => {
+      mutate({ action: 'skipTo', projectId: pid, stepNo: n, track: 'mfg' }, n > mfgDefs().length ? '제조 전 공정 완료 처리했습니다' : `제조 ${n}번 공정부터 진행합니다 (이전 공정 완료 처리)`, (d, u, re) => {
         const p = byId(d, pid); if (!p) return;
         applySkipLocal(p, n, true);
-        state.openStep = n;
+        if (!re) state.openStep = n;
       });
     }
     if (id === 'skipBtn') {
       const n = Number($('#skipSel').value);
-      mutate({ action: 'skipTo', projectId: pid, stepNo: n }, `${n}번 공정부터 진행합니다 (이전 공정 완료 처리)`, d => {
+      mutate({ action: 'skipTo', projectId: pid, stepNo: n }, `${n}번 공정부터 진행합니다 (이전 공정 완료 처리)`, (d, u, re) => {
         const p = byId(d, pid); if (!p) return;
         applySkipLocal(p, n);
-        state.openStep = n;
+        if (!re) state.openStep = n;
       });
     }
     if (id === 'mUnslot') { e.preventDefault(); unplaceDev(findProject(pid)); return; }
@@ -2048,6 +2155,7 @@
   // 사용자 선택: shared list (Users sheet) — pick = this PC's 작성자; add/remove = 품질 비밀번호
   function openUsers() {
     state.openProjectId = null;
+    const un = $('#uNew'), typed = un && !$('#overlay').hidden && !openUsers.added ? un.value : '', foc = un && document.activeElement === un; openUsers.added = false;
     const cur = LS.get('track.user') || '';
     const list = (state.data && state.data.users) || [];
     $('#mSlot').textContent = '이 PC의 작성자 · 공정 담당자 자동 입력에 사용';
@@ -2058,6 +2166,7 @@
       <div class="uadd"><input class="in" id="uNew" placeholder="이름 추가 (예: 홍길동)" maxlength="30" autocomplete="off"><button class="btn primary" id="uAdd">추가</button></div>
       <div class="hint" style="margin-top:6px">목록은 모든 PC에서 공유됩니다. 추가·삭제는 품질 비밀번호가 필요합니다.</div>`;
     openModal(true);
+    if (typed) $('#uNew').value = typed; if (foc) $('#uNew').focus();
   }
   $('#mBody').addEventListener('click', e => {
     const pk = e.target.closest('[data-upick]');
@@ -2069,7 +2178,8 @@
       const n = ($('#uNew').value || '').trim(); if (!n) { $('#uNew').focus(); return; }
       if (((state.data && state.data.users) || []).includes(n)) { toast('이미 있는 이름입니다', true); return; }
       if (!LS.get('track.user')) { LS.set('track.user', n); renderUser(); } // first name added becomes this PC's 작성자
-      mutate({ action: 'addUser', name: n }, `${n} 추가되었습니다`, d => { d.users = (d.users || []).concat(n); });
+      openUsers.added = true;
+      mutate({ action: 'addUser', name: n }, `${n} 추가되었습니다`, d => { d.users = (d.users || []).filter(x => x !== n).concat(n); });
       setTimeout(() => { if (!$('#overlay').hidden && $('#mTitle').textContent === '사용자 선택') openUsers(); }, 50);
     }
   });
@@ -2197,7 +2307,7 @@
     const btn = $('#seSave'); btn.disabled = true; $('#seMsg').textContent = '저장 중… (프로젝트 공정 기록을 옮기는 중)'; $('#seMsg').className = 'hint adm-msg';
     try {
       const j = await adminPost({ action: 'adminSetSteps', track: SE.track, steps: R.map(r => ({ from: r.from, name: r.name.trim(), par: r.par, file: r.file, measure: r.measure, checks: r.checks, pack: r.pack })) });
-      const st = j.status; delete j.status; state.data = j; render(true);
+      const st = j.status; delete j.status; setServer(j);
       toast(`${SE.track === 'qa' ? '품질' : '제조'} 공정이 저장되었습니다 (${R.length}단계)`);
       renderAdmin(st);
     } catch (err) { renderStepEditor(err.message, true); if (!SS.get(ADM_KEY)) setTimeout(openAdmin, 1200); }
@@ -2245,16 +2355,16 @@
   }
 
   async function load(manual) {
-    if (state.pending) return;
-    if (!manual && !$('#overlay').hidden) return; // don't disturb while editing
+    if (!manual && state.data && (state.pending || !$('#overlay').hidden)) return; // don't disturb while editing
+    const seen = applied;
     try {
-      state.data = await apiGet({ action: 'bootstrap' });
-      render(true);
+      const j = await apiGet({ action: 'bootstrap' });
+      if (seen === applied) setServer(j); // otherwise a save was confirmed meanwhile: this answer is older than the screen
       if (DEV && !SY.rows && !SY.loading) loadSync(false);
       $('#banner').hidden = !DEMO;
       if (DEMO) $('#banner').textContent = '데모 모드입니다. config.js에 Apps Script URL을 설정하면 실제 데이터가 연동됩니다.';
       if (manual) toast('새로고침 완료');
-    } catch (e) { toast('불러오기 실패: ' + e.message, true); $('#lastSync').textContent = '연결 오류'; }
+    } catch (e) { toast('불러오기 실패: ' + e.message, true); if (!SQ.status()) $('#lastSync').textContent = '연결 오류'; }
   }
 
   // ===================== Demo backend =====================
@@ -2332,6 +2442,15 @@
         if (p.action === 'refFile') { const r = refs.find(x => x.id === p.id); return r ? wait({ ok: true, name: r.fileName, mime: r.mime, data: r._data || '' }) : wait({ ok: false, error: '파일 없음' }); }
         return wait(snap());
       },
+      async batch(list) { // like the server: in order, each opId once
+        const results = []; let last = null;
+        for (const b of list) {
+          if ((this._seen = this._seen || new Set()).has(b.opId)) { results.push({ opId: b.opId, ok: true, dup: true }); continue; }
+          const j = await this.post(b); if (j.ok) { this._seen.add(b.opId); last = j; } results.push({ opId: b.opId, ok: !!j.ok, error: j.error });
+        }
+        const isB = last && last.board && !last.projects;
+        return { ok: true, results, data: snap(), board: isB || list.some(b => /Board$|^deleteRef$/.test(b.action)) ? { board: JSON.parse(JSON.stringify(board)), refs: JSON.parse(JSON.stringify(refs)) } : undefined };
+      },
       post(b) {
         const fail = (msg) => wait({ ok: false, error: msg });
         if (b.action === 'adminSetSteps') { // 서버 adminSetSteps_ 와 같은 규칙 (검증은 화면에서)
@@ -2357,9 +2476,9 @@
           if (db.some(p => p.state === 'active' && p.projectName === b.projectName)) return fail('이미 등록된 진행중 프로젝트입니다.');
           if (b.slot && isPackD(b.slot)) return fail('패킹 칸 조건 불충족');
           const occ = b.slot && occupied(b.slot);
-          if (occ && !b.force) return fail('이미 배치됨');
+          if (occ && (!b.force || (b.occ && b.occ !== occ.id))) return fail('이미 배치됨');
           if (occ) occ.slot = null;
-          const p = mk('P' + Date.now(), b.slot ? Number(b.slot) : null, b.projectName, -1); p.steps.forEach(s => { if (startDone(s.stepNo, b.startStep || 1, STEPS.length)) s.status = '완료'; }); if ((b.startStep || 1) >= STEPS.length) { p.state = 'shipped'; p.slot = null; } p.createdAt = now(); p.createdBy = b.user;
+          const p = mk(b.cid || 'P' + Date.now(), b.slot ? Number(b.slot) : null, b.projectName, -1); p.steps.forEach(s => { if (startDone(s.stepNo, b.startStep || 1, STEPS.length)) s.status = '완료'; }); if ((b.startStep || 1) >= STEPS.length) { p.state = 'shipped'; p.slot = null; } p.createdAt = now(); p.createdBy = b.user;
           db.push(p); log(b, '프로젝트 등록', p);
         }
         if (b.action === 'syncProjects') {
@@ -2367,7 +2486,7 @@
             if (db.some(x => x.state !== 'removed' && x.projectName === it.name)) return;
             let slot = it.slot ? Number(it.slot) : null;
             if (slot && (occupied(slot) || (isPackD(slot) && it.startStep < PACK_MIN_STEP))) slot = null;
-            const np = mk('S' + Date.now() + k, slot, it.name, -1); np.steps.forEach(s => { if (startDone(s.stepNo, it.startStep || 1, STEPS.length)) s.status = '완료'; }); if ((it.startStep || 1) >= STEPS.length) { np.state = 'shipped'; np.slot = null; }
+            const np = mk(it.cid || 'S' + Date.now() + k, slot, it.name, -1); np.steps.forEach(s => { if (startDone(s.stepNo, it.startStep || 1, STEPS.length)) s.status = '완료'; }); if ((it.startStep || 1) >= STEPS.length) { np.state = 'shipped'; np.slot = null; }
             db.push(np); log(b, 'sync', np, null, '참조 시트 동기화 · ' + (slot ? slot + '번 배치' : '미배치'));
           });
           return wait(snap());
@@ -2379,7 +2498,7 @@
           ncrAt = now(); const j = snap(); j.ncrResult = { added, filled: 0 }; return wait(j);
         }
         const bd = () => wait({ ok: true, board: JSON.parse(JSON.stringify(board)), refs: JSON.parse(JSON.stringify(refs)) });
-        if (b.action === 'saveBoard') { const ex = board.find(x => x.id === b.id); const f = { kind: b.kind, date: b.date, author: b.author, attendees: b.attendees, content: b.content, applyDate: b.applyDate, status: b.status, note: b.note }; if (ex) Object.assign(ex, f, { updatedAt: now(), updatedBy: b.user }); else board.push(Object.assign({ id: 'B' + Date.now(), createdAt: now(), createdBy: b.user }, f)); return bd(); }
+        if (b.action === 'saveBoard') { const ex = board.find(x => x.id === b.id); const f = { kind: b.kind, date: b.date, author: b.author, attendees: b.attendees, content: b.content, applyDate: b.applyDate, status: b.status, note: b.note }; if (ex) Object.assign(ex, f, { updatedAt: now(), updatedBy: b.user }); else board.push(Object.assign({ id: b.id || 'B' + Date.now(), createdAt: now(), createdBy: b.user }, f)); return bd(); }
         if (b.action === 'deleteBoard') { const k = board.findIndex(x => x.id === b.id); if (k >= 0) board.splice(k, 1); return bd(); }
         if (b.action === 'saveRef') { refs.push({ id: 'R' + Date.now(), title: b.title, author: b.author, date: b.date, desc: b.desc, url: b.url || '', fileName: b.fileName || '', fileId: b.data ? 'F' + Date.now() : '', size: b.data ? String(Math.floor(b.data.length * 3 / 4)) : '', mime: b.mime || '', _data: b.data || '', createdAt: now(), createdBy: b.user }); return bd(); }
         if (b.action === 'deleteRef') { const k = refs.findIndex(x => x.id === b.id); if (k >= 0) refs.splice(k, 1); return bd(); }
@@ -2392,7 +2511,7 @@
         if (b.action === 'setSlot' && p) {
           if (b.slot && isPackD(b.slot) && curNo(p) < PACK_MIN_STEP) return fail('패킹 칸에는 ' + PACK_MIN_STEP + '번 공정 이상만 배치할 수 있습니다.');
           const occ = b.slot && occupied(b.slot, p.id);
-          if (occ && !b.force) return fail('이미 배치됨');
+          if (occ && (!b.force || (b.occ && b.occ !== occ.id))) return fail('이미 배치됨');
           if (occ) occ.slot = null;
           p.slot = b.slot ? Number(b.slot) : null; log(b, '배치 변경', p);
         }
@@ -2437,7 +2556,7 @@
     const key = await uploadKey(mfg); if (key === false) return false;
     const { s, ov, nv } = merge();
     const xv = h => vibHMax(nv[h]) || (vibAny(ov[h]) ? '' : String(s[h] || ''));
-    saveMeas(p.id, [{ stepNo: def.no, x1: xv('x1'), x2: xv('x2'), vib: nv }], `진동 측정값 저장 완료 · ${mfg ? '제조' : '품질'} · ${p.projectName}`, mfg, key);
+    saveMeas(p.id, [{ stepNo: def.no, x1: xv('x1'), x2: xv('x2'), vib: nv, prev: prevMeas(s) }], `진동 측정값 저장 완료 · ${mfg ? '제조' : '품질'} · ${p.projectName}`, mfg, key);
     return true;
   };
 
@@ -2456,7 +2575,7 @@
     const ok = await confirmBox('측정값 업로드', `${p.projectName}\n${what} · ${u.hand} = ${u.value}${old ? `\n(기존 값 ${old} → 덮어쓰기)` : ''}`);
     if (!ok) return;
     const key = await uploadKey(mfg); if (key === false) return;
-    const item = { stepNo: def.no, x1: k === 'x1' ? u.value : String(s.x1 || ''), x2: k === 'x2' ? u.value : String(s.x2 || '') };
+    const item = { stepNo: def.no, x1: k === 'x1' ? u.value : String(s.x1 || ''), x2: k === 'x2' ? u.value : String(s.x2 || ''), prev: prevMeas(s) };
     saveMeas(p.id, [item], `측정값 업로드 완료 · ${mfg ? '제조' : '품질'} · ${p.projectName} ${u.hand} ${u.value}`, mfg, key);
     // 같은 구분·공정·핸드의 그래프 PNG도 함께 저장 (프로젝트 창 '그래프 확인'에서 조회)
     let png = ''; try { png = typeof u.png === 'function' ? u.png() : ''; } catch (_) { png = ''; }
@@ -2483,7 +2602,7 @@
   async function withMainKey(fn) { if (needKey('') && !(await askKey(''))) return; return fn(); }
   async function loadEtc() {
     ETC.loading = true;
-    try { const r = await apiGet({ action: 'board' }); ETC.data = { board: r.board || [], refs: r.refs || [] }; }
+    try { const r = await apiGet({ action: 'board' }); ETC.data = { board: r.board || [], refs: r.refs || [] }; etcRedraw(); }
     catch (e) { toast('기타 탭을 불러오지 못했습니다: ' + e.message, true); if (!ETC.data) ETC.data = { board: [], refs: [] }; }
     ETC.loading = false; if (state.tab === 'etc') renderEtc();
   }
@@ -2513,6 +2632,7 @@
     if (focused) { const i = $('#etcQ'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
   }
   function openEtcForm(kind, row) {
+    ETC.prev = row ? Object.assign({}, row) : null;
     state.openProjectId = null;
     const r = row || {}; const def = ETC_DEF[kind];
     const me = LS.get('track.user') || '';
@@ -2540,12 +2660,19 @@
     openModal(true);
   }
   const fileB64 = (file) => new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result).split(',')[1] || ''); fr.onerror = () => rej(new Error('파일을 읽지 못했습니다')); fr.readAsDataURL(file); });
-  async function etcPost(body, okMsg) {
+  async function etcPost(body, okMsg) { // file upload: waits for the server
     body.user = getUser();
     const j = await apiPost(body);
     ETC.data = { board: j.board || [], refs: j.refs || [] };
     toast(okMsg); renderEtc();
   }
+  function etcMutate(body, okMsg, apply) { // posts: drawn now, saved in the background
+    const run = () => { if (ETC.data) apply(ETC.data); if (state.tab === 'etc') renderEtc(); };
+    if (!mutate(body, okMsg, null)) return false;
+    ETC.pend = (ETC.pend || []).filter(x => SQ.live().includes(x.op)); ETC.pend.push({ op: SQ.live()[SQ.live().length - 1], apply });
+    run(); return true;
+  }
+  const etcRedraw = () => { ETC.pend = (ETC.pend || []).filter(x => SQ.live().includes(x.op)); if (ETC.data) ETC.pend.forEach(x => x.apply(ETC.data)); };
   async function etcSave(btn) {
     const box = $('#mBody .etc-form'); const kind = box.dataset.kind; const id = box.dataset.id;
     const val = n => { const el = box.querySelector(`[name=${n}]`); return el ? el.value.trim() : ''; };
@@ -2566,16 +2693,18 @@
       return;
     }
     if (!val('content')) { toast('내용을 입력하세요', true); return; }
-    body = { action: 'saveBoard', id, kind, date: val('date'), author: val('author'), attendees: val('attendees'), content: val('content'), applyDate: val('applyDate'), status: val('status'), note: val('note') };
-    await withMainKey(async () => {
-      btn.disabled = true;
-      try { await etcPost(body, id ? '수정되었습니다' : '등록되었습니다'); closeModal(); }
-      catch (e) { toast('저장 실패: ' + e.message, true); btn.disabled = false; }
+    const bid = id || 'B' + newPid().slice(1);
+    const v = { kind, date: val('date'), author: val('author'), attendees: val('attendees'), content: val('content'), applyDate: val('applyDate'), status: val('status'), note: val('note') };
+    await withMainKey(() => {
+      const user = getUser();
+      if (etcMutate(Object.assign({ action: 'saveBoard', id: bid, prev: id ? ETC.prev : undefined }, v), id ? '수정되었습니다' : '등록되었습니다', d => {
+        const r = d.board.find(x => x.id === bid); if (r) Object.assign(r, v, { updatedAt: nowStr(), updatedBy: user }); else d.board.push(Object.assign({ id: bid, createdAt: nowStr(), createdBy: user }, v));
+      })) closeModal();
     });
   }
   async function etcDelete(action, id, label) {
     if (!confirm(`${label}을(를) 삭제할까요?${action === 'deleteRef' ? '\n첨부 파일은 구글 드라이브 휴지통으로 이동합니다 (30일 안에 복구 가능).' : ''}`)) return;
-    await withMainKey(async () => { try { await etcPost({ action, id }, '삭제되었습니다'); if (!$('#overlay').hidden && $('#mBody .etc-form')) closeModal(); } catch (e) { toast('삭제 실패: ' + e.message, true); } });
+    await withMainKey(() => { if (etcMutate({ action, id }, '삭제되었습니다', d => { const k = action === 'deleteRef' ? 'refs' : 'board'; d[k] = d[k].filter(x => x.id !== id); }) && !$('#overlay').hidden && $('#mBody .etc-form')) closeModal(); });
   }
   async function refDownload(id, btn) {
     btn.disabled = true; toast('파일을 내려받는 중…');
@@ -2611,6 +2740,7 @@
   $('#plan').classList.add('skeleton');
   load(false).then(() => {
     $('#plan').classList.remove('skeleton');
+    if (state.data) SQ.start(); else { const t = setInterval(() => { if (state.data) { clearInterval(t); SQ.start(); } }, 1000); } // first server data, then the saves left from an earlier visit
     loadNames(false).catch(() => null); // prefetch for instant registration
     loadSync(false); // sync tab badge
   });
