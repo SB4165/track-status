@@ -80,7 +80,7 @@ const bizNorm_ = (v) => String(v || '').replace(/\s+/g, '').toUpperCase();
 function bizToday_() { return Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd'); }
 
 // ---------- reference: whole BACKLOG (SYSTEM + SYSTEM편성대기 + HISTORY, every year) ----------
-// The BACKLOG file can take ~100 s to open, so pages read a copy (sheet BizBacklog) refreshed hourly by bizAutoSync_ or by 목록 새로고침.
+// The BACKLOG file is slow to open, so pages read a copy (sheet BizBacklog) refreshed hourly by bizAutoSync_ or by 목록 새로고침.
 const BACKLOG_SRCS = ['SYSTEM', '편성대기', 'HISTORY'];
 let BACKLOG_ = null;
 function backlog_(refresh, noBuild) {
@@ -103,30 +103,33 @@ function backlog_(refresh, noBuild) {
   backlogCachePut_(rows);
   return (BACKLOG_ = rows);
 }
+// Sheets API (Apps Script 서비스 'Sheets'): reads values without opening the file, which can run past the 6-minute limit
 function backlogRead_() {
-  const ss = SpreadsheetApp.openById(REF_SPREADSHEET_ID);
-  const tabs = ss.getSheets();
-  const sys = ss.getSheetByName(REF_SHEET_NAME) || tabs.find(s => s.getSheetId() === REF_SHEET_GID);
+  const get = (ranges) => Sheets.Spreadsheets.Values.batchGet(REF_SPREADSHEET_ID, { ranges: ranges, majorDimension: 'COLUMNS' }).valueRanges;
+  const tabs = Sheets.Spreadsheets.get(REF_SPREADSHEET_ID, { fields: 'sheets.properties(sheetId,title)' }).sheets.map(s => s.properties);
+  const sys = tabs.find(t => t.title === REF_SHEET_NAME) || tabs.find(t => t.sheetId === REF_SHEET_GID);
   if (!sys) throw new Error('참조 시트(' + REF_SHEET_NAME + ')를 찾을 수 없습니다.');
-  const wait = ss.getSheetByName('SYSTEM편성대기');
-  const list = [[BACKLOG_SRCS[0], sys]].concat(wait ? [[BACKLOG_SRCS[1], wait]] : [], tabs.filter(s => /^HISTORY\b/.test(s.getName())).map(s => [BACKLOG_SRCS[2], s]));
+  const list = [[BACKLOG_SRCS[0], sys.title]].concat(tabs.filter(t => t.title === 'SYSTEM편성대기').map(t => [BACKLOG_SRCS[1], t.title]), tabs.filter(t => /^HISTORY\b/.test(t.title)).map(t => [BACKLOG_SRCS[2], t.title]));
   const norm = v => String(v || '').replace(/\s+/g, ' ').trim().toUpperCase();
-  const seen = {}, rows = [];
-  list.forEach(x => {
-    const src = x[0], sh = x[1], last = sh.getLastRow(), lastCol = sh.getLastColumn();
-    if (last < 2) return;
-    const top = sh.getRange(1, 1, Math.min(10, last), lastCol).getDisplayValues(); // header search only; data read column by column (fast)
-    let hr = -1, h = [];
-    for (let i = 0; i < top.length && hr < 0; i++) { const r = top[i].map(norm); if (r.indexOf('PROJECT NO.') >= 0 && r.indexOf('TYPE') >= 0) { hr = i; h = r; } }
+  const q = t => "'" + t.replace(/'/g, "''") + "'!";
+  const letter = i => { let s = ''; for (i++; i > 0; i = Math.floor((i - 1) / 26)) s = String.fromCharCode(65 + (i - 1) % 26) + s; return s; };
+  const KEYS = ['PROJECT NO.', 'TYPE', 'FACTORY OUT DATE', '사업장', '개발/양산'];
+  const jobs = [], ranges = [];
+  get(list.map(x => q(x[1]) + '1:10')).forEach((vr, t) => {
+    const cols = vr.values || [], src = list[t][0]; let hr = -1, at = [];
+    for (let i = 0; i < 10 && hr < 0; i++) { const row = cols.map(c => norm(c[i])); at = KEYS.map(k => row.indexOf(k)); if (at[0] >= 0 && at[1] >= 0) hr = i; }
     if (hr < 0) { if (src === BACKLOG_SRCS[0]) throw new Error('참조 시트에서 "PROJECT NO." / "TYPE" 헤더를 찾을 수 없습니다.'); return; }
-    const n = last - (hr + 1); if (n < 1) return;
-    let cat = h.indexOf('개발/양산'); if (cat < 0 && src !== BACKLOG_SRCS[2]) cat = DEV_REF_COL - 1;
-    const col = k => (k >= 0 ? sh.getRange(hr + 2, k + 1, n, 1).getDisplayValues().map(r => String(r[0] || '').trim()) : []);
-    const names = col(h.indexOf('PROJECT NO.')), types = col(h.indexOf('TYPE')), ships = col(h.indexOf('FACTORY OUT DATE')), sites = col(h.indexOf('사업장')), cats = col(cat);
-    names.forEach((name, i) => {
-      if (!name || seen[name]) return; // same name in several tabs: SYSTEM > 편성대기 > HISTORY
+    if (at[4] < 0 && src !== BACKLOG_SRCS[2]) at[4] = DEV_REF_COL - 1;
+    jobs.push({ src: src, at: at.map(c => { if (c < 0) return -1; ranges.push(q(list[t][1]) + letter(c) + (hr + 2) + ':' + letter(c)); return ranges.length - 1; }) });
+  });
+  const data = get(ranges).map(r => (r.values && r.values[0]) || []);
+  const seen = {}, rows = [];
+  jobs.forEach(j => {
+    const v = (k, i) => (j.at[k] < 0 ? '' : String(data[j.at[k]][i] || '').trim());
+    data[j.at[0]].forEach((_, i) => {
+      const name = v(0, i); if (!name || seen[name]) return; // same name in several tabs: SYSTEM > 편성대기 > HISTORY
       seen[name] = 1;
-      rows.push({ src: src, name: name, type: String(types[i] || '').replace(/\s*\n\s*/g, ' '), ship: bizDate_(ships[i]), site: sites[i] || '', cat: cats[i] || '' });
+      rows.push({ src: j.src, name: name, type: v(1, i).replace(/\s*\n\s*/g, ' '), ship: bizDate_(v(2, i)), site: v(3, i), cat: v(4, i) });
     });
   });
   return rows;
