@@ -923,20 +923,22 @@
   const isMeasure = isMeasureQ;
   // 제조 FAT 측정값 are kept apart from 품질 (p.mfgMeas[no] = {x1, x2})
   const measSrc = (p, no, mfg) => (mfg ? ((p.mfgMeas || {})[no] || {}) : ((p.steps || []).find(x => Number(x.stepNo) === Number(no)) || {}));
-  // 진동 (FAT 측정(진동)): X1/X2 each hold LONG/SHORT and/or LEFT/RIGHT max (MIN-MAX) + source file label; x1/x2 = largest value
-  const VK = [['L', 'LONG'], ['S', 'SHORT'], ['LT', 'LEFT'], ['RT', 'RIGHT']];
+  // 진동 (FAT 측정(진동)): X1/X2 each hold LONG/LEFT and SHORT/RIGHT max (MIN-MAX) + source file label; x1/x2 = largest value
+  // older records kept LEFT/RIGHT apart (LT/RT): read into L/S here (both present -> larger value)
+  const VK = [['L', 'LONG/LEFT'], ['S', 'SHORT/RIGHT']]; const VK_OLD = { L: 'LT', S: 'RT' };
   const VKL = Object.fromEntries(VK);
   const vibHas = (h, keys) => keys.some(x => h[x] && h[x].v);
   const isVib = (no) => measDefs().some(d => d.no === Number(no) && /진동/.test(d.name));
   const vibOf = (s) => { let o = null; try { o = s && s.vib ? (typeof s.vib === 'string' ? JSON.parse(s.vib) : s.vib) : null; } catch (_) { o = null; }
     const g = (h, k) => ({ v: String((o && o[h] && o[h][k] && o[h][k].v) || ''), f: String((o && o[h] && o[h][k] && o[h][k].f) || '') });
-    const hh = (h) => Object.fromEntries(VK.map(([k]) => [k, g(h, k)]));
+    const pick = (a, b) => (!b.v ? a : !a.v || Number(b.v) > Number(a.v) ? b : a);
+    const hh = (h) => Object.fromEntries(VK.map(([k]) => [k, pick(g(h, k), g(h, VK_OLD[k]))]));
     return { x1: hh('x1'), x2: hh('x2') }; };
   const vibMax = (...a) => { const xs = a.map(x => String(x || '').trim()).filter(x => x !== '' && isFinite(Number(x))); return xs.length ? xs.reduce((m, x) => (Number(x) > Number(m) ? x : m)) : a.map(x => String(x || '').trim()).find(Boolean) || ''; };
   const vibHMax = (h) => vibMax(...VK.map(([k]) => h[k].v));
   const vibAny = (h) => VK.some(([k]) => h[k].v);
   const vibFile = (f) => { const m = String(f || '').match(/(LONG|SHORT|LEFT|RIGHT)?[_\s-]*(\d+)\s*$/i); return m ? m[2] : String(f || ''); };
-  const vibText = (s, k) => { const h = vibOf(s)[k]; const t = VK.filter(([x]) => h[x].v).map(([x, l]) => `${l} ${h[x].v}${h[x].f ? ` (${vibFile(h[x].f)}번)` : ''}`); return t.length ? t.join(' · ') : String(s[k] || ''); };
+  const vibText = (s, k) => { const h = vibOf(s)[k]; const t = VK.filter(([x]) => h[x].v).map(([x, l]) => `${l} ${h[x].v}${h[x].f ? ` (${h[x].f})` : ''}`); return t.length ? t.join(' · ') : String(s[k] || ''); };
   // p/mfg given -> '그래프 확인' button right of each value (enabled when a FAT graph PNG was uploaded for that track/step/hand); 진동은 그래프 없음
   const measInputs = (no, s, p, mfg) => isVib(no) ? ['x1', 'x2'].map(k => { const h = vibOf(s)[k]; const legacy = !vibAny(h) && String(s[k] || '').trim();
     return `<span class="mxw vib"><span class="vh">${k.toUpperCase()}</span><span class="vcol">${VK.map(([x, l]) => `<label class="mx"><span>${l}</span><input type="text" inputmode="decimal" data-mx="${no}" data-k="${k}${x}" value="${esc(h[x].v)}" placeholder="${legacy ? esc(legacy) : '값'}" title="${h[x].f ? esc(`파일 ${h[x].f}`) : ''}">${h[x].f ? `<em class="vf" title="${esc(h[x].f)}">${esc(vibFile(h[x].f))}번</em>` : ''}</label>`).join('')}</span></span>`; }).join('') : ['x1', 'x2'].map(k => {
@@ -947,7 +949,7 @@
   function measChanges(p, onlyNo, mfg) {
     return measDefs().filter(d => !onlyNo || d.no === onlyNo).map(d => {
       const s = measSrc(p, d.no, mfg);
-      if (isVib(d.no)) { // LONG/SHORT/LEFT/RIGHT inputs; file label kept only while the value is unchanged
+      if (isVib(d.no)) { // LONG/LEFT, SHORT/RIGHT inputs; file label kept only while the value is unchanged
         const ov = vibOf(s); const nv = { x1: {}, x2: {} }; let ch = false;
         ['x1', 'x2'].forEach(h => VK.forEach(([x]) => { const el = $(`#mBody [data-mx="${d.no}"][data-k="${h}${x}"]`); const v = el ? el.value.trim() : ov[h][x].v; if (v !== ov[h][x].v) ch = true; nv[h][x] = { v, f: v === ov[h][x].v ? ov[h][x].f : '' }; }));
         if (!ch) return null;
@@ -1130,12 +1132,12 @@
     body.scrollTop = scroll;
   }
   // 통합 project window: 제조 + 품질 steps, read-only
-  // 통합 창 맨 위: FAT 측정값 (제조 · 품질, 조회 전용). 진동 = LONG/SHORT/LEFT/RIGHT 최대값 + 파일 번호, 그래프 없음
+  // 통합 창 맨 위: FAT 측정값 (제조 · 품질, 조회 전용). 진동 = LONG/LEFT · SHORT/RIGHT 최대값 + 파일, 그래프 없음
   function roMeasHTML(p) {
     const defs = measDefs(); if (!defs.length) return '';
     const cell = (no, mfg, k) => { const s = measSrc(p, no, mfg); const t = isVib(no) ? vibText(s, k) : String(s[k] || '');
       const tr = mfg ? 'mfg' : 'qa'; const at = !isVib(no) && (p.fatGr || {})[`${tr}|${no}|${k.toUpperCase()}`];
-      return `<td>${t ? esc(t) : '<span class="muted">-</span>'}${at ? ` <button type="button" class="btn ghost gbtn" data-graph="${tr}|${no}|${k.toUpperCase()}" title="업로드된 FAT 그래프 보기 (${esc(at)})">그래프</button>` : ''}</td>`; };
+      return `<td>${t ? (isVib(no) ? t.split(' · ').map(esc).join('<br>') : esc(t)) : '<span class="muted">-</span>'}${at ? ` <button type="button" class="btn ghost gbtn" data-graph="${tr}|${no}|${k.toUpperCase()}" title="업로드된 FAT 그래프 보기 (${esc(at)})">그래프</button>` : ''}</td>`; };
     return `<div class="measbox ro-meas"><div class="mh"><b>FAT 측정값</b><span class="hint">조회 전용 — 수정은 제조·품질 창에서</span></div>
       <div class="rm-wrap"><table class="rm-tbl"><thead><tr><th rowspan="2">항목</th><th colspan="2">제조</th><th colspan="2">품질</th></tr><tr><th>X1</th><th>X2</th><th>X1</th><th>X2</th></tr></thead>
       <tbody>${defs.map(d => `<tr><th>${d.no}. ${esc(String(d.name).replace(/^FAT 측정/, '').replace(/^\((.*)\)$/, '$1') || d.name)}</th>${cell(d.no, true, 'x1')}${cell(d.no, true, 'x2')}${cell(d.no, false, 'x1')}${cell(d.no, false, 'x2')}</tr>`).join('')}</tbody></table></div></div>`;
@@ -2315,23 +2317,25 @@
 
   // FAT 측정값 업로드는 건마다 비밀번호 입력 (세션에 저장하지 않음). 비밀번호 미설정 서버면 '' (묻지 않음), 취소 = false
   const uploadKey = async (mfg) => { const sc = mfg ? 'mfg' : ''; if (!keyRequired(sc)) return ''; const v = await askKey(sc, true); return v || false; };
-  // FAT 테스트 > 진동: 파일별 MIN-MAX 중 구분(LONG/SHORT/LEFT/RIGHT)별 최대값 -> 진동 공정 X1/X2 (다른 핸드 값 유지)
+  // FAT 테스트 > 진동: 핸드(X1/X2) × LONG/LEFT · SHORT/RIGHT 최대값 -> 진동 공정 측정값. 한 번의 확인·비밀번호로 함께 저장, 파일이 없는 칸은 기존 값 유지
   if (window.VibTab) window.VibTab.upload = async (u) => {
     const mfg = u.track === 'mfg';
     const p = activeProjects().find(x => x.projectName === u.proj);
     if (!p) { toast(`'${u.proj}'은(는) 등록된 진행중 프로젝트가 아닙니다`, true); return false; }
     const def = measDefs().find(d => /진동/.test(d.name));
     if (!def) { toast('진동 측정 공정을 찾을 수 없습니다', true); return false; }
-    const s = measSrc(p, def.no, mfg); const ov = vibOf(s); const k = u.hand === 'X2' ? 'x2' : 'x1';
-    const nv = JSON.parse(JSON.stringify(ov));
-    VK.forEach(([x]) => { if (u[x] && u[x].v !== '') nv[k][x] = { v: u[x].v, f: u[x].f }; });
-    const line = (h) => VK.filter(([x]) => h[x].v).map(([x, l]) => `${l} ${h[x].v}${h[x].f ? ` (${h[x].f})` : ''}`).join(' · ') || '-';
-    const old = line(ov[k]);
-    const ok = await confirmBox('진동 측정값 업로드', `${p.projectName}\n[${mfg ? '제조' : '품질'}] ${def.no}. ${def.name} · ${u.hand}\n${line(nv[k])}${old !== '-' ? `\n(기존 ${old} → 덮어쓰기)` : ''}`);
+    // 저장 직전에 최신 값으로 다시 합침 (입력하는 동안 다른 값이 갱신될 수 있음)
+    const merge = () => { const s = measSrc(activeProjects().find(x => x.id === p.id) || p, def.no, mfg); const ov = vibOf(s); const nv = JSON.parse(JSON.stringify(ov)); const lines = [];
+      ['X1', 'X2'].forEach(H => VK.forEach(([x, l]) => { const n = (u.hands[H] || {})[x]; if (!n || n.v === '') return; const k = H.toLowerCase(); const o = ov[k][x].v;
+        nv[k][x] = { v: n.v, f: n.f }; lines.push(`${H} ${l}: ${o ? `${o} → ` : ''}${n.v} (${n.f})`); }));
+      return { s, ov, nv, lines }; };
+    const m0 = merge(); if (!m0.lines.length) { toast('저장할 값이 없습니다', true); return false; }
+    const ok = await confirmBox('진동 측정값 저장', `${p.projectName}\n[${mfg ? '제조' : '품질'}] ${def.no}. ${def.name}\n\n${m0.lines.join('\n')}\n\n이 장비에 저장할까요?${m0.lines.length < 4 ? ' (파일이 없는 칸은 기존 값 유지)' : ''}`);
     if (!ok) return false;
     const key = await uploadKey(mfg); if (key === false) return false;
+    const { s, ov, nv } = merge();
     const xv = h => vibHMax(nv[h]) || (vibAny(ov[h]) ? '' : String(s[h] || ''));
-    saveMeas(p.id, [{ stepNo: def.no, x1: xv('x1'), x2: xv('x2'), vib: nv }], `진동 측정값 업로드 완료 · ${mfg ? '제조' : '품질'} · ${p.projectName} ${u.hand}`, mfg, key);
+    saveMeas(p.id, [{ stepNo: def.no, x1: xv('x1'), x2: xv('x2'), vib: nv }], `진동 측정값 저장 완료 · ${mfg ? '제조' : '품질'} · ${p.projectName}`, mfg, key);
     return true;
   };
 

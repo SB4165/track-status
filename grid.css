@@ -1,0 +1,47 @@
+/* 표 공통 스타일 (표 표준) — grid.js용. biz.css와 같은 규칙 */
+.dt-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; } .dt-n { font-size: 13px; color: var(--text-2); margin-right: auto; }
+.btn.sm { height: 32px; padding: 0 10px; font-size: 12.5px; border-radius: 8px; }
+.dt-mob { display: none; }
+.dt-wrap { overflow: auto; max-height: 72vh; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.bzt { border-collapse: separate; border-spacing: 0; table-layout: fixed; font-size: 13px; min-width: 100%; }
+.bzt th { position: sticky; top: 0; z-index: 2; background: var(--surface-2); color: var(--text-2); font-weight: 700; text-align: left; padding: 8px 22px 8px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; cursor: pointer; user-select: none; }
+.bzt th:first-child, .bzt td:first-child { position: sticky; left: 0; z-index: 1; } .bzt th:first-child { z-index: 3; } .bzt td:first-child { background: var(--surface); }
+.bzt th .th { overflow: hidden; text-overflow: ellipsis; display: block; } .bzt th.flt { color: var(--accent); }
+.bzt th .fb { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); border: 0; background: none; color: inherit; cursor: pointer; font-size: 12px; padding: 4px; border-radius: 4px; } .bzt th .fb:hover { background: var(--line); }
+.bzt th .rz { position: absolute; right: -3px; top: 0; bottom: 0; width: 7px; cursor: col-resize; z-index: 4; }
+.bzt td { padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.bzt td.tw { white-space: normal; word-break: keep-all; overflow-wrap: anywhere; }
+.bzt td small { display: block; font-size: 11px; color: var(--text-2); }
+.bzt tbody tr:hover td { background: var(--accent-soft); } .bzt td.sel { background: color-mix(in srgb, var(--accent) 18%, var(--surface)) !important; }
+.bzt tr.grp td { position: static; background: var(--surface-2); font-size: 13px; color: var(--text-2); cursor: default; padding: 7px 10px; } .bzt tr.grp b { color: var(--text); } .bzt tr.grp em { font-style: normal; margin-left: 4px; }
+.bzt .dt-none { text-align: center; color: var(--text-3); padding: 28px; cursor: default; }
+.bzt select { height: 30px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--surface); font: inherit; font-size: 13px; padding: 0 6px; max-width: 100%; }
+.ib { width: 32px; height: 32px; display: inline-grid; place-items: center; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--text-2); cursor: pointer; } .ib svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2; } .ib:hover { color: var(--delay); border-color: var(--delay); }
+#fpop { display: none; } #fpop.on { display: flex; flex-direction: column; gap: 8px; position: fixed; z-index: 70; width: 280px; max-height: 380px; background: var(--surface); border: 1px solid var(--line-strong); border-radius: 12px; box-shadow: var(--shadow-lg); padding: 10px; box-sizing: border-box; }
+#fpop .fp-h { display: flex; justify-content: space-between; align-items: center; } #fpop .icon-btn { width: 30px; height: 30px; }
+#fpop .fp-s, #fpop .fp-f { display: flex; gap: 6px; } #fpop .fp-f { justify-content: flex-end; } #fpop .fp-s .btn { flex: 1; }
+#fpop .fp-t { height: 34px; border: 1px solid var(--line-strong); border-radius: 8px; padding: 0 10px; font: inherit; font-size: 13px; background: var(--surface); color: var(--text); }
+#fpop .fp-all { font-size: 13px; font-weight: 700; display: flex; gap: 6px; align-items: center; }
+#fpop .fp-l { overflow: auto; flex: 1; min-height: 60px; border: 1px solid var(--line); border-radius: 8px; padding: 4px 6px; }
+#fpop .fp-l label { display: flex; gap: 6px; align-items: center; font-size: 13px; padding: 3px 0; } #fpop .fp-l label span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } #fpop .fp-l em { font-style: normal; color: var(--text-3); font-size: 12px; }
+#fpop .fp-m { display: grid; gap: 6px; overflow: auto; } #fpop .fp-m .btn { justify-content: flex-start; height: 44px; }
+.bzt td { cursor: default; } .bzt td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.bzt td.c-act { padding: 3px 10px; text-overflow: clip; } .bzt td { vertical-align: middle; }
+.bzt .ex { color: var(--danger); font-weight: 700; }
+.bzt .mx-tag { font-style: normal; font-size: 10.5px; font-weight: 800; color: #fff; background: #0e7490; border-radius: 5px; padding: 1px 5px; }
+@media (max-width: 760px) {
+  .dt-mob { display: inline-flex; } .dt-pc { display: none; }
+  .dt-wrap { max-height: none; overflow: visible; border: 0; background: none; }
+  .bzt, .bzt tbody { display: block; width: 100% !important; min-width: 0; } .bzt colgroup, .bzt thead { display: none; }
+  .bzt tr { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin-bottom: 10px; box-shadow: var(--shadow); }
+  .bzt tr.grp { display: block; background: none; border: 0; box-shadow: none; padding: 6px 2px 0; margin: 0; } .bzt tr.grp td { background: none; padding: 0; }
+  .bzt td { display: block; position: static !important; border: 0; padding: 0; white-space: normal; overflow: visible; background: none !important; font-size: 14px; }
+  .bzt td::before { content: attr(data-l); display: block; font-size: 11px; color: var(--text-3); font-weight: 700; margin-bottom: 2px; }
+  .bzt td.c-top { grid-row: 1; } .bzt td.c-top::before, .bzt td.c-title::before { display: none; }
+  .bzt td.c-title { grid-column: 1 / -1; font-size: 16px; font-weight: 700; line-height: 1.4; }
+  .bzt td.c-act { grid-column: 1 / -1; text-align: right; } .bzt td.c-act::before { display: none; } .bzt .ib { width: 44px; height: 44px; }
+  #fpop.on.sheet-b { left: 0 !important; right: 0; bottom: 0; top: auto !important; width: 100%; max-height: 80vh; border-radius: 16px 16px 0 0; padding: 14px; }
+  #fpop .fp-l label { padding: 8px 0; } #fpop .btn.sm { height: 44px; }
+  .dt-bar .btn.sm, .bzt .btn.sm { height: 44px; } #fpop input[type=search] { font-size: 16px; }
+  .bzt td.num { text-align: left; } .bzt td.c-name { grid-column: 1 / -1; overflow-wrap: anywhere; }
+}

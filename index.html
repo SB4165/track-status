@@ -7,7 +7,8 @@
   <script>/* 비즈타워 is a separate page (biz.html) */(function(){try{var q=new URLSearchParams(location.search).get('ws');if(q==='biz'||(!q&&localStorage.getItem('track.ws')==='biz'))location.replace('biz.html');}catch(e){}})();</script>
   <meta name="theme-color" content="#f4f5f7">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
-  <link rel="stylesheet" href="style.css?v=76">
+  <link rel="stylesheet" href="style.css?v=77">
+  <link rel="stylesheet" href="grid.css?v=1">
   <style>
     /* process list: never taller than the visible window, so no step is cut off in short windows or inside the portal iframe */
     .proc-side { max-height: max(240px, calc(100vh - 126px)) !important; scrollbar-width: thin; }
@@ -191,9 +192,10 @@
   <script src="config.js?v=59"></script>
   <script src="fat.js?v=67"></script>
   <script src="res.js?v=61"></script>
-  <script src="vib.js?v=2"></script>
-  <script src="app.js?v=73"></script>
-  <script src="changelog.js?v=5"></script>
+  <script src="grid.js?v=1"></script>
+  <script src="vib.js?v=3"></script>
+  <script src="app.js?v=74"></script>
+  <script src="changelog.js?v=6"></script>
   <script>/* site menu: add 비즈타워 (app.js switches with ?ws=biz -> redirected above) */(function(){var m=document.querySelector('#wsSw .ws-menu');if(!m||m.querySelector('[data-ws="biz"]'))return;var b=document.createElement('button');b.type='button';b.setAttribute('role','option');b.className='ws-o';b.dataset.ws='biz';b.innerHTML='<span class="ck"></span>비즈타워';m.appendChild(b);})();</script>
 </body>
 </html>
