@@ -2,7 +2,7 @@
  * 비즈타워 (ws=biz) — 성남 프로젝트 장비별 이슈 · 조치현황
  * Called from Code.gs doGet/doPost (ws === 'biz') and autoSyncNcr (hourly).
  * Own DB spreadsheet (Script Property BIZ_DB_ID, created on first use); password = WRITE_KEY (품질).
- * Projects: BACKLOG SYSTEM rows whose 사업장 contains 성남 (PROJECT NO. + TYPE + Factory Out Date).
+ * Projects: every BACKLOG project (SYSTEM + SYSTEM편성대기 + HISTORY) or a typed name; rows whose 사업장 contains 성남 are listed first.
  * Issues: synced one-way for projects placed in 1·2·3공장 from 수입/공정 부적합 (YYYY) + 품질검수(제조) 부적합 (YYYY)
  *   (rows whose 조치사항 is 자체처리 / 정상진행 are skipped); 수입검사 issues are typed on the site.
  */
@@ -10,7 +10,10 @@ const BIZ_SITE_TEXT = '성남';
 const BIZ_SKIP_ACTIONS = ['자체처리', '정상진행'];
 const BIZ_STATUSES = ['미조치', '조치중', '완료', '보류'];
 const BIZ_TABS = { '1': '1공장', '2': '2공장', '3': '3공장', in: '수입검사' };
-const BIZ_SLOTS = { '1': 15, '2': 6, '3': 10 };
+const BIZ_SLOTS = { '1': 15, '2': 6, '3': 15 };
+const BIZ_ROBOT = { '1': 5 }; // 로봇 배치존: numbered after the equipment slots (1공장 16-20 = 로봇 1-5)
+const bizSlotMax_ = (plant) => (BIZ_SLOTS[plant] || 0) + (BIZ_ROBOT[plant] || 0);
+const bizSlotName_ = (plant, s) => (Number(s) > BIZ_SLOTS[plant] ? '로봇 ' + (s - BIZ_SLOTS[plant]) + '번' : s + '번');
 const BIZ_PHOTO_MAX = 3 * 1024 * 1024;
 const BIZ_SHEETS = {
   BizProjects: ['id', 'name', 'type', 'plant', 'slot', 'shipMode', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'],
@@ -20,6 +23,7 @@ const BIZ_SHEETS = {
   BizHistory: ['at', 'by', 'action', 'detail'],
   BizUsers: ['name', 'addedAt', 'addedBy'],
   BizRefs: ['name', 'type', 'ship'],
+  BizBacklog: ['src', 'name', 'type', 'ship', 'site', 'cat'],
 };
 // source sheets (newest year tab is picked automatically); fields located by header text
 const BIZ_SRC = [
@@ -75,41 +79,89 @@ function bizHist_(by, action, detail) { bizAppend_('BizHistory', [[now_(), by ||
 const bizNorm_ = (v) => String(v || '').replace(/\s+/g, '').toUpperCase();
 function bizToday_() { return Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd'); }
 
-// ---------- reference: 성남 projects (BACKLOG SYSTEM) ----------
-function bizRefRows_(refresh) {
-  const cache = CacheService.getScriptCache();
+// ---------- reference: whole BACKLOG (SYSTEM + SYSTEM편성대기 + HISTORY, every year) ----------
+// The BACKLOG file is slow to open, so pages read a copy (sheet BizBacklog) refreshed hourly by bizAutoSync_ or by 목록 새로고침.
+const BACKLOG_SRCS = ['SYSTEM', '편성대기', 'HISTORY'];
+let BACKLOG_ = null;
+function backlog_(refresh, noBuild) {
+  if (BACKLOG_ && !refresh) return BACKLOG_;
   if (!refresh) {
-    const hit = cache.get('BIZ_ref1'); if (hit) return JSON.parse(hit);
-    const snap = bizSheet_('BizRefs'); // last copy (the BACKLOG sheet can take ~100 s to open, so pages never wait for it)
-    if (snap.getLastRow() > 1) { const rows = snap.getRange(2, 1, snap.getLastRow() - 1, 3).getValues().map(r => ({ name: String(r[0]), type: String(r[1]), ship: String(r[2]) })).filter(r => r.name); try { cache.put('BIZ_ref1', JSON.stringify(rows), 21600); } catch (_) { /* too large */ } return rows; }
+    const hit = backlogCacheGet_(); if (hit) return (BACKLOG_ = hit);
+    const sh = bizSheet_('BizBacklog'), n = sh.getLastRow() - 1;
+    if (n > 0) {
+      BACKLOG_ = sh.getRange(2, 1, n, 6).getValues().map(r => ({ src: String(r[0]), name: String(r[1]), type: String(r[2]), ship: String(r[3]), site: String(r[4]), cat: String(r[5]) })).filter(r => r.name);
+      backlogCachePut_(BACKLOG_); return BACKLOG_;
+    }
+    if (noBuild) return [];
   }
-  const ref = SpreadsheetApp.openById(REF_SPREADSHEET_ID);
-  const sh = ref.getSheetByName(REF_SHEET_NAME) || ref.getSheets().find(s => s.getSheetId() === REF_SHEET_GID);
-  if (!sh) throw new Error('참조 시트(' + REF_SHEET_NAME + ')를 찾을 수 없습니다.');
-  const last = sh.getLastRow(), lastCol = sh.getLastColumn();
-  if (last < 2) return [];
+  const rows = backlogRead_();
+  const sh = bizSheet_('BizBacklog'), old = sh.getLastRow() - 1;
+  const need = rows.length + 1 - sh.getMaxRows(); if (need > 0) sh.insertRowsAfter(sh.getMaxRows(), need);
+  if (rows.length) sh.getRange(2, 1, rows.length, 6).setNumberFormat('@').setValues(rows.map(r => [r.src, r.name, r.type, r.ship, r.site, r.cat]));
+  if (old > rows.length) sh.getRange(rows.length + 2, 1, old - rows.length, 6).clearContent();
+  PropertiesService.getScriptProperties().setProperty('BIZ_BACKLOG_AT', now_());
+  backlogCachePut_(rows);
+  return (BACKLOG_ = rows);
+}
+// Sheets API (Apps Script 서비스 'Sheets'): reads values without opening the file, which can run past the 6-minute limit
+function backlogRead_() {
+  const get = (ranges) => Sheets.Spreadsheets.Values.batchGet(REF_SPREADSHEET_ID, { ranges: ranges, majorDimension: 'COLUMNS' }).valueRanges;
+  const tabs = Sheets.Spreadsheets.get(REF_SPREADSHEET_ID, { fields: 'sheets.properties(sheetId,title)' }).sheets.map(s => s.properties);
+  const sys = tabs.find(t => t.title === REF_SHEET_NAME) || tabs.find(t => t.sheetId === REF_SHEET_GID);
+  if (!sys) throw new Error('참조 시트(' + REF_SHEET_NAME + ')를 찾을 수 없습니다.');
+  const list = [[BACKLOG_SRCS[0], sys.title]].concat(tabs.filter(t => t.title === 'SYSTEM편성대기').map(t => [BACKLOG_SRCS[1], t.title]), tabs.filter(t => /^HISTORY\b/.test(t.title)).map(t => [BACKLOG_SRCS[2], t.title]));
   const norm = v => String(v || '').replace(/\s+/g, ' ').trim().toUpperCase();
-  const top = sh.getRange(1, 1, Math.min(10, last), lastCol).getDisplayValues(); // header search only; data read column by column (fast)
-  let hr = -1, c = {};
-  for (let i = 0; i < top.length && hr < 0; i++) {
-    const row = top[i].map(norm);
-    const k = { name: row.indexOf('PROJECT NO.'), type: row.indexOf('TYPE'), ship: row.indexOf('FACTORY OUT DATE'), site: row.indexOf('사업장') };
-    if (k.name >= 0 && k.site >= 0) { hr = i; c = k; }
-  }
-  if (hr < 0) throw new Error('참조 시트에서 "PROJECT NO." / "사업장" 헤더를 찾을 수 없습니다.');
-  const n = last - (hr + 1); if (n < 1) return [];
-  const col = k => (k >= 0 ? sh.getRange(hr + 2, k + 1, n, 1).getDisplayValues().map(r => String(r[0] || '').trim()) : []);
-  const names = col(c.name), sites = col(c.site), types = col(c.type), ships = col(c.ship);
-  const seen = {}, rows = [];
-  names.forEach((name, i) => {
-    if (!name || seen[name] || String(sites[i] || '').indexOf(BIZ_SITE_TEXT) < 0) return;
-    seen[name] = 1;
-    rows.push({ name: name, type: String(types[i] || '').replace(/\s*\n\s*/g, ' '), ship: bizDate_(ships[i]) });
+  const q = t => "'" + t.replace(/'/g, "''") + "'!";
+  const letter = i => { let s = ''; for (i++; i > 0; i = Math.floor((i - 1) / 26)) s = String.fromCharCode(65 + (i - 1) % 26) + s; return s; };
+  const KEYS = ['PROJECT NO.', 'TYPE', 'FACTORY OUT DATE', '사업장', '개발/양산'];
+  const jobs = [], ranges = [];
+  get(list.map(x => q(x[1]) + '1:10')).forEach((vr, t) => {
+    const cols = vr.values || [], src = list[t][0]; let hr = -1, at = [];
+    for (let i = 0; i < 10 && hr < 0; i++) { const row = cols.map(c => norm(c[i])); at = KEYS.map(k => row.indexOf(k)); if (at[0] >= 0 && at[1] >= 0) hr = i; }
+    if (hr < 0) { if (src === BACKLOG_SRCS[0]) throw new Error('참조 시트에서 "PROJECT NO." / "TYPE" 헤더를 찾을 수 없습니다.'); return; }
+    if (at[4] < 0 && src !== BACKLOG_SRCS[2]) at[4] = DEV_REF_COL - 1;
+    jobs.push({ src: src, at: at.map(c => { if (c < 0) return -1; ranges.push(q(list[t][1]) + letter(c) + (hr + 2) + ':' + letter(c)); return ranges.length - 1; }) });
   });
-  try { cache.put('BIZ_ref1', JSON.stringify(rows), 21600); } catch (_) { /* too large */ }
-  const snap = bizSheet_('BizRefs'); snap.getRange(2, 1, Math.max(snap.getMaxRows() - 1, 1), 3).clearContent();
-  if (rows.length) snap.getRange(2, 1, rows.length, 3).setNumberFormat('@').setValues(rows.map(r => [r.name, r.type, r.ship]));
+  const data = get(ranges).map(r => (r.values && r.values[0]) || []);
+  const seen = {}, rows = [];
+  jobs.forEach(j => {
+    const v = (k, i) => (j.at[k] < 0 ? '' : String(data[j.at[k]][i] || '').trim());
+    data[j.at[0]].forEach((_, i) => {
+      const name = v(0, i); if (!name || seen[name]) return; // same name in several tabs: SYSTEM > 편성대기 > HISTORY
+      seen[name] = 1;
+      rows.push({ src: j.src, name: name, type: v(1, i).replace(/\s*\n\s*/g, ' '), ship: bizDate_(v(2, i)), site: v(3, i), cat: v(4, i) });
+    });
+  });
   return rows;
+}
+// CacheService holds 100 KB per key: the list is split into parts
+function backlogCachePut_(rows) {
+  try {
+    const s = JSON.stringify(rows), id = String(Date.now()), size = 30000, m = {}; let k = 0;
+    for (let i = 0; i < s.length; i += size) m['BL_' + id + '_' + (k++)] = s.slice(i, i + size);
+    const c = CacheService.getScriptCache(); c.putAll(m, 21600); c.put('BL_head', id + '|' + k, 21600);
+  } catch (_) { /* sheet copy is used instead */ }
+}
+function backlogCacheGet_() {
+  try {
+    const c = CacheService.getScriptCache(), hd = c.get('BL_head'); if (!hd) return null;
+    const id = hd.split('|')[0], n = Number(hd.split('|')[1]), keys = [];
+    for (let i = 0; i < n; i++) keys.push('BL_' + id + '_' + i);
+    const m = c.getAll(keys); if (!keys.every(k => m[k])) return null;
+    return JSON.parse(keys.map(k => m[k]).join(''));
+  } catch (_) { return null; }
+}
+function backlogOut_(refresh) {
+  const rows = backlog_(refresh);
+  return { srcs: BACKLOG_SRCS, rows: rows.map(r => [BACKLOG_SRCS.indexOf(r.src), r.name, r.type, r.ship, r.site, r.cat]), at: PropertiesService.getScriptProperties().getProperty('BIZ_BACKLOG_AT') || '' };
+}
+
+// ---------- reference: 성남 projects (SYSTEM + 편성대기) ----------
+function bizRefRows_(refresh) {
+  const all = backlog_(refresh, true);
+  if (all.length) return all.filter(r => r.src !== BACKLOG_SRCS[2] && r.site.indexOf(BIZ_SITE_TEXT) >= 0).map(r => ({ name: r.name, type: r.type, ship: r.ship }));
+  const snap = bizSheet_('BizRefs'); // copy made before v81, until the first BACKLOG copy exists
+  return snap.getLastRow() < 2 ? [] : snap.getRange(2, 1, snap.getLastRow() - 1, 3).getValues().map(r => ({ name: String(r[0]), type: String(r[1]), ship: String(r[2]) })).filter(r => r.name);
 }
 // '2026-09-16', '26-09-16', '2026. 9. 16', '09/16' -> 'yyyy-MM-dd' (year fallback = given year)
 function bizDate_(v, year) {
@@ -157,6 +209,7 @@ function bizNewest_(ss, re) {
 function bizGet_(p) {
   switch (p.action) {
     case 'refRows': return { ok: true, rows: bizRefRows_(p.refresh === '1') };
+    case 'backlog': return Object.assign({ ok: true }, backlogOut_(p.refresh === '1'));
     case 'photos': return { ok: true, photos: bizRead_('BizPhotos').filter(r => r.issueId === String(p.issueId)).map(r => ({ id: r.id, actionId: r.actionId, name: r.name, thumb: r.thumb, at: r.at, by: r.by })) };
     case 'photo': {
       const r = bizRead_('BizPhotos').filter(x => x.id === String(p.id))[0];
@@ -216,7 +269,7 @@ function bizRemoveUser_(b) {
 
 function bizBoot_() {
   const refs = bizRefRows_(false);
-  const refMap = {}; refs.forEach(r => { refMap[r.name] = r; });
+  const refMap = {}; refs.concat(backlog_(false, true)).forEach(r => { if (!refMap[r.name]) refMap[r.name] = r; });
   const today = bizToday_();
   const projects = bizRead_('BizProjects').filter(p => p.plant).map(p => {
     const ref = refMap[p.name] || {};
@@ -231,30 +284,32 @@ function bizBoot_() {
   const users = bizUsers_();
   let lists = { causes: [], blames: {} }; try { lists = bizLists_(false); } catch (_) { /* optional */ }
   const props = PropertiesService.getScriptProperties();
-  return { projects: projects, issues: issues, actions: actions, refs: refs, lists: lists, users: users, slots: BIZ_SLOTS, statuses: BIZ_STATUSES,
+  return { projects: projects, issues: issues, actions: actions, refs: refs, lists: lists, users: users, slots: BIZ_SLOTS, robots: BIZ_ROBOT, statuses: BIZ_STATUSES,
     keyRequired: !!props.getProperty('WRITE_KEY'), syncedAt: props.getProperty('BIZ_SYNCED_AT') || '', today: today, serverTime: now_() };
 }
 
 // ---------- projects ----------
 function bizAssign_(b) {
-  const name = String(b.name || '').trim(); const plant = String(b.plant || '');
+  const name = String(b.name || '').trim().slice(0, 80); const plant = String(b.plant || '');
   if (!name) throw new Error('프로젝트를 선택하세요.');
   if (!BIZ_TABS[plant] || plant === 'in') throw new Error('공장을 선택하세요.');
-  const ref = bizRefRows_(false).filter(r => r.name === name)[0];
+  const ref = backlog_(false, true).concat(bizRefRows_(false)).filter(r => r.name === name)[0]; // none = typed on the site
   const all = bizRead_('BizProjects');
   let slot = '';
   if (BIZ_SLOTS[plant]) {
     slot = Number(b.slot) || 0;
     if (!slot) { const used = {}; all.forEach(p => { if (p.plant === plant && p.slot) used[p.slot] = 1; }); for (let s = 1; s <= BIZ_SLOTS[plant]; s++) if (!used[s]) { slot = s; break; } }
-    if (!slot || slot > BIZ_SLOTS[plant]) throw new Error(BIZ_TABS[plant] + '에 빈 칸이 없습니다.');
+    if (!slot || slot > bizSlotMax_(plant)) throw new Error(BIZ_TABS[plant] + '에 빈 칸이 없습니다.');
     const occ = all.filter(p => p.plant === plant && Number(p.slot) === slot && p.name !== name)[0];
-    if (occ) { if (!b.force) throw new Error(BIZ_TABS[plant] + ' ' + slot + '번에 이미 "' + occ.name + '"이(가) 있습니다.'); occ.plant = ''; occ.slot = ''; occ.updatedAt = now_(); occ.updatedBy = b.user || ''; bizSetRow_('BizProjects', occ._row, occ); }
+    if (occ) { if (!b.force) throw new Error(BIZ_TABS[plant] + ' ' + bizSlotName_(plant, slot) + '에 이미 "' + occ.name + '"이(가) 있습니다.'); occ.plant = ''; occ.slot = ''; occ.updatedAt = now_(); occ.updatedBy = b.user || ''; bizSetRow_('BizProjects', occ._row, occ); }
   }
   const t = now_();
   const ex = all.filter(p => p.name === name)[0];
-  if (ex) { ex.plant = plant; ex.slot = slot; ex.type = ref ? ref.type : ex.type; ex.updatedAt = t; ex.updatedBy = b.user || ''; bizSetRow_('BizProjects', ex._row, ex); }
-  else bizAppend_('BizProjects', [BIZ_SHEETS.BizProjects.map(k => ({ id: bizCid_(b.cid, 'BP'), name: name, type: ref ? ref.type : '', plant: plant, slot: slot, shipMode: '', createdAt: t, createdBy: b.user || '', updatedAt: t, updatedBy: b.user || '' })[k])]);
-  bizHist_(b.user, 'assign', name + ' → ' + BIZ_TABS[plant] + (slot ? ' ' + slot + '번' : ''));
+  const type = (ref && ref.type) || String(b.type || '').trim().slice(0, 60);
+  const mode = ref && ref.ship && ref.ship < bizToday_() ? 'active' : ''; // placed by hand after its ship date: stays on the board
+  if (ex) { if (!ex.plant) ex.shipMode = mode; ex.plant = plant; ex.slot = slot; ex.type = type || ex.type; ex.updatedAt = t; ex.updatedBy = b.user || ''; bizSetRow_('BizProjects', ex._row, ex); }
+  else bizAppend_('BizProjects', [BIZ_SHEETS.BizProjects.map(k => ({ id: bizCid_(b.cid, 'BP'), name: name, type: type, plant: plant, slot: slot, shipMode: mode, createdAt: t, createdBy: b.user || '', updatedAt: t, updatedBy: b.user || '' })[k])]);
+  bizHist_(b.user, 'assign', name + ' → ' + BIZ_TABS[plant] + (slot ? ' ' + bizSlotName_(plant, slot) : '') + (ref ? '' : ' (직접 입력)'));
   if (BIZ_SLOTS[plant]) bizSyncSoon_(name);
   return { syncSoon: !!BIZ_SLOTS[plant] };
 }
@@ -280,7 +335,7 @@ function bizSyncSoonRun() {
 function bizUnassign_(b) {
   const p = bizRead_('BizProjects').filter(x => x.id === String(b.id))[0];
   if (!p) throw new Error('프로젝트를 찾을 수 없습니다.');
-  const was = BIZ_TABS[p.plant] + (p.slot ? ' ' + p.slot + '번' : '');
+  const was = BIZ_TABS[p.plant] + (p.slot ? ' ' + bizSlotName_(p.plant, p.slot) : '');
   p.plant = ''; p.slot = ''; p.updatedAt = now_(); p.updatedBy = b.user || '';
   bizSetRow_('BizProjects', p._row, p);
   bizHist_(b.user, 'unassign', p.name + ' (' + was + ' 해제)');
@@ -290,12 +345,12 @@ function bizMoveSlot_(b) {
   const all = bizRead_('BizProjects');
   const p = all.filter(x => x.id === String(b.id))[0];
   if (!p || !BIZ_SLOTS[p.plant]) throw new Error('프로젝트를 찾을 수 없습니다.');
-  const to = Number(b.slot); if (!to || to > BIZ_SLOTS[p.plant]) throw new Error('칸 번호가 올바르지 않습니다.');
+  const to = Number(b.slot); if (!to || to > bizSlotMax_(p.plant)) throw new Error('칸 번호가 올바르지 않습니다.');
   const occ = all.filter(x => x.plant === p.plant && Number(x.slot) === to && x.id !== p.id)[0];
   if (occ) { occ.slot = p.slot; bizSetRow_('BizProjects', occ._row, occ); }
   p.slot = to; p.updatedAt = now_(); p.updatedBy = b.user || '';
   bizSetRow_('BizProjects', p._row, p);
-  bizHist_(b.user, 'move', p.name + ' → ' + BIZ_TABS[p.plant] + ' ' + to + '번' + (occ ? ' (' + occ.name + '와 교체)' : ''));
+  bizHist_(b.user, 'move', p.name + ' → ' + BIZ_TABS[p.plant] + ' ' + bizSlotName_(p.plant, to) + (occ ? ' (' + occ.name + '와 교체)' : ''));
   return {};
 }
 function bizSetShip_(b) {
@@ -477,6 +532,6 @@ function bizSync_(b) {
 }
 function bizAutoSync_() {
   if (!PropertiesService.getScriptProperties().getProperty('BIZ_DB_ID')) return; // 비즈타워 not used yet
-  try { bizRefRows_(true); bizLists_(true); } catch (e) { console.error('biz refs: ' + e); } // refresh the 성남 project copy + dropdowns hourly
+  try { backlog_(true); bizLists_(true); } catch (e) { console.error('biz refs: ' + e); } // refresh the BACKLOG copy + dropdowns hourly
   bizSync_({ user: 'auto', auto: true });
 }

@@ -243,6 +243,7 @@ function doGet(e) {
       case 'projectNames': return json_({ ok: true, names: getProjectNames_(p.refresh === '1') });
       case 'history':      return json_({ ok: true, rows: getHistory_(p) });
       case 'refRows':      return json_({ ok: true, rows: getRefRows_(p.refresh === '1'), serverTime: now_() });
+      case 'backlog':      return json_(Object.assign({ ok: true }, backlogOut_(p.refresh === '1'))); // 개발: every BACKLOG project (Biz.gs)
       case 'board':        return json_(Object.assign({ ok: true }, boardData_()));
       case 'refFile':      return json_(Object.assign({ ok: true }, refFile_(p.id)));
       case 'fatGraph':     return json_(Object.assign({ ok: true }, fatGraph_(p)));
@@ -472,6 +473,10 @@ function getProjectNames_(refresh) {
 
 // Reference rows: { no (sheet order), name, type, ship } where TYPE contains TRACK
 function getRefRows_(refresh) {
+  if (WS === 'dev') { // 개발: SYSTEM + SYSTEM편성대기 rows with 개발/양산 = 개발, from the hourly BACKLOG copy (Biz.gs)
+    return backlog_(refresh).filter(r => r.src !== 'HISTORY' && r.cat.indexOf(REF_FILTER_TEXT) >= 0)
+      .map((r, i) => ({ no: i + 1, name: r.name, type: r.type, cat: r.cat, ship: r.ship }));
+  }
   const cache = CacheService.getScriptCache();
   if (!refresh) {
     const hit = cache.get((WS === 'dev' ? 'DEV_refRows4' : 'refRows3'));

@@ -468,7 +468,7 @@
   // 개발: TYPE (reference sheet column J) next to the project name
   const refTypeHTML = (name) => {
     if (!DEV || !SY.rows) return '';
-    const r = SY.rows.find(x => x.name === name);
+    const r = SY.rows.find(x => x.name === name) || Backlog.find(name);
     return r && r.type ? ` <span class="ptype">${esc(r.type)}</span>` : '';
   };
   // 좁은 배치도(모바일)용 짧은 이름: 'RD-SH-13-013 MPR#7' -> 'MPR#7', 'MISC-MPR6 #1' -> 'MPR6 #1'
@@ -490,7 +490,7 @@
       : `<div class="step"><b>전 공정 완료</b>${pill('완료')}</div>`;
     return `<button class="card ${pack ? 'pack' : ''} ${plan ? 'plan' : ''} ${i.hasIssue ? 'has-issue' : ''}" ${(state.dash === 'qa' || state.dash === 'mfg') && FINE ? 'draggable="true"' : ''} data-pid="${esc(p.id)}" data-st="${esc(i.curStatus)}" title="${esc(p.projectName)}">
       ${typesHTML(slot)}
-      <div class="card-top">${tag}<span class="pname">${esc(p.projectName)}${refTypeHTML(p.projectName)}</span><span class="msh">${esc(shortName(p.projectName))}</span><span class="mst">${i.cur ? esc(i.cur.stepNo + '. ' + i.cur.stepName) : '완료'}</span></div>
+      <div class="card-top">${tag}<span class="pname">${esc(p.projectName)}${refTypeHTML(p.projectName)}</span><span class="msh">${esc(shortName(p.projectName))}</span><span class="mst">${i.cur ? esc(i.cur.stepNo + '. ' + i.cur.stepName) : '완료'}</span>${DEV ? '<span class="unp" role="button" data-un="1" title="배치 해제" aria-label="배치 해제"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></span>' : ''}</div>
       <div class="cur"><div class="lbl">${pack || plan ? esc(slotName(slot)) + ' · ' : ''}현재 공정${i.curGroup.length > 1 ? '<span class="partag">병행</span>' : ''}</div>${curHtml}</div>
       <div class="segs">${segs}</div>
       <div class="pct">${i.done}/${i.total} 완료 · ${i.pct}%</div>
@@ -1075,7 +1075,7 @@
     body.innerHTML = `
       <div class="box">
         <div class="grid3 sumgrid">
-          <label class="f">배치${active ? `<select class="in" id="mSlotSel">${slotOptions(p.slot, p)}</select>` : `<input type="text" value="출하완료" disabled>`}</label>
+          <label class="f">배치${active ? `<select class="in" id="mSlotSel">${slotOptions(p.slot, p)}</select>${DEV && p.slot ? '<button type="button" class="btn" id="mUnslot" style="margin-top:6px">배치 해제</button>' : ''}` : `<input type="text" value="출하완료" disabled>`}</label>
           ${sumFieldsHTML(i)}
         </div>
         ${measBoxHTML(p, false)}
@@ -1176,6 +1176,7 @@
 
   // mode: { slot } for register, { edit: project } for rename
   function openPicker(mode) {
+    if (DEV) { openPickerDev(mode); return; }
     const editP = mode.edit || null;
     state.openProjectId = null;
     $('#mSlot').textContent = editP ? `현재: ${editP.projectName}` : `참조 시트(${DEV ? '개발' : 'TRACK'})에서 선택`;
@@ -1241,7 +1242,104 @@
     setTimeout(() => $('#q').focus(), 60);
   }
 
+  // 개발: one window for 등록 · 빈 칸 배치 · 이름 수정 — registered(미배치) + whole BACKLOG (every year) + typed name
+  function openPickerDev(mode) {
+    const editP = mode.edit || null, at = mode.slot ? Number(mode.slot) : '';
+    state.openProjectId = null;
+    $('#mSlot').textContent = editP ? `현재: ${editP.projectName}` : at ? `${slotName(at)} 위치` : 'BACKLOG 전체에서 선택 또는 직접 입력';
+    $('#mTitle').textContent = editP ? '프로젝트명 수정' : at ? '프로젝트 배치' : '프로젝트 등록';
+    $('#mBody').innerHTML = `
+      <label class="f">프로젝트 검색 · 직접 입력<input type="search" id="q" placeholder="PROJECT NO. · TYPE" autocomplete="off"></label>
+      <div class="hint" id="blMeta" style="margin-top:6px"></div>
+      <div class="search-list" id="list"></div>
+      ${editP ? '' : `<div class="grid2" style="margin-top:12px">
+        <label class="f">시작 공정<select class="in" id="regStart">${startOptions(1)}</select></label>
+        <label class="f">배치 (선택)<select class="in" id="regSlot">${slotOptions(at, fakeProj(1))}</select></label>
+      </div><div class="hint" style="margin-top:6px">시작 공정 이전 공정은 '완료'로 등록됩니다. 이미 등록된 프로젝트는 진행 기록을 그대로 두고 배치만 합니다.</div>`}
+      <div class="row-end between">
+        <button class="btn ghost" id="reloadNames">목록 새로고침</button>
+        <span class="row-end" style="gap:10px;margin:0"><span class="hint" id="regHint"></span><button class="btn primary" id="regBtn" disabled></button></span>
+      </div>`;
+    openModal(true);
+    let sel = null, busy = false, items = []; // sel: { name, p? , man? }
+    const N = Backlog.norm, alive = () => !!$('#blMeta');
+    const isDev = r => String(r.cat || '').includes('개발') && r.src !== 'HISTORY';
+    const draw = () => {
+      if (!alive()) return;
+      const q = $('#q').value.trim(), reg = {};
+      projects().filter(p => p.state !== 'removed').forEach(p => { const k = N(p.projectName); if (!reg[k] || p.state === 'active') reg[k] = p; });
+      const base = Backlog.rows || (state.names || []).map(n => ({ src: 'SYSTEM', name: n, type: '', ship: '', cat: '개발' }));
+      const own = editP ? [] : Object.values(reg).filter(p => p.state === 'active' && !p.slot && N(p.projectName).includes(N(q)));
+      const r = Backlog.search(base, q, isDev, 80), ownK = new Set(own.map(p => N(p.projectName)));
+      items = own.map(p => ({ name: p.projectName, p, note: '등록됨 · 미배치' }));
+      // registered (placed / shipped) projects that are not in the BACKLOG are still found by name
+      if (q && !editP) Object.values(reg).filter(p => !ownK.has(N(p.projectName)) && !Backlog.find(p.projectName) && N(p.projectName).includes(N(q))).forEach(p => items.push({ name: p.projectName, p }));
+      r.list.forEach(x => { const k = N(x.name); if (!ownK.has(k)) items.push({ name: x.name, type: x.type, p: reg[k], note: Backlog.meta(x) }); });
+      items.forEach(x => {
+        if (!x.p) return;
+        if (x.p.state === 'shipped') { x.note = '등록됨 · 출하완료'; if (editP) x.off = true; }
+        else if (x.p.slot) { x.note = `등록됨 · ${slotName(x.p.slot)} 배치중`; x.off = !!editP; }
+        else if (editP) { x.note = '등록됨'; x.off = true; }
+      });
+      const man = q && !busy && !base.some(x => N(x.name) === N(q)) && !reg[N(q)] ? { name: q.replace(/\s+/g, ' ').slice(0, 80), man: true } : null;
+      const free = items.filter(x => !x.off);
+      if (q && free.length === 1 && items.length === 1 && !man) sel = free[0];
+      else if (sel) sel = sel.man ? (man && man.name === sel.name ? man : null) : free.find(x => x.name === sel.name) || null;
+      $('#list').innerHTML = (man ? `<button type="button" data-man="1" class="man ${sel && sel.man ? 'sel' : ''}"><span>＋ "${esc(man.name)}" 직접 입력</span><small>BACKLOG에 없는 이름</small></button>` : '')
+        + items.map((x, i) => `<button type="button" data-i="${i}" class="${sel === x ? 'sel' : ''}" ${x.off ? 'disabled' : ''}><span>${esc(x.name)}${x.type ? ` <small>${esc(x.type)}</small>` : ''}</span><small>${esc(x.note || '')}</small></button>`).join('')
+        || `<div class="none">${busy ? '불러오는 중…' : '검색 결과가 없습니다'}</div>`;
+      draw.man = man;
+      $('#blMeta').textContent = busy ? 'BACKLOG 전체 목록을 불러오는 중…' : Backlog.rows ? `BACKLOG 전체 ${Backlog.rows.length}건 (개발 먼저 표시)${r.total > r.list.length ? ` · 검색 결과 ${r.total}건 중 ${r.list.length}건 표시` : ''}${Backlog.at ? ' · ' + Backlog.at + ' 기준' : ''}` : '전체 목록을 불러오지 못했습니다 · 목록 새로고침을 눌러 주세요';
+      const old = sel && sel.p;
+      if (!editP) $('#regStart').disabled = !!old;
+      $('#regBtn').textContent = editP ? '변경' : old ? '배치' : '등록';
+      $('#regBtn').disabled = !sel || (editP && sel.name === editP.projectName) || (!editP && !!old && !$('#regSlot').value);
+      $('#regHint').textContent = sel ? (old && !editP && !$('#regSlot').value ? '배치할 칸을 선택하세요' : '선택: ' + sel.name) : '프로젝트를 선택하세요';
+    };
+    const fetchAll = refresh => { busy = true; draw(); Backlog.load(apiGet, refresh).then(() => { if (refresh && alive()) { toast('BACKLOG 목록을 새로 불러왔습니다'); loadSync(false); } }).catch(e => { if (alive()) toast('목록 불러오기 실패: ' + e.message, true); }).finally(() => { busy = false; draw(); }); };
+    $('#q').addEventListener('input', draw);
+    if (!editP) $('#regSlot').addEventListener('change', draw);
+    const pick = e => { const b = e.target.closest('button'); if (!b || b.disabled) return false; sel = b.dataset.man ? draw.man : items[Number(b.dataset.i)]; const name = sel.name, m = sel.man; draw(); if (!sel) sel = m ? draw.man : items.find(x => x.name === name) || null; return true; };
+    $('#list').addEventListener('click', pick);
+    $('#list').addEventListener('dblclick', e => { if (e.target.closest('button') && !$('#regBtn').disabled) $('#regBtn').click(); });
+    $('#reloadNames').addEventListener('click', () => fetchAll(true));
+    $('#regBtn').addEventListener('click', () => {
+      if (!sel) return;
+      const name = sel.name, old = sel.p;
+      if (editP) {
+        const pid = editP.id;
+        mutate({ action: 'updateProject', projectId: pid, projectName: name }, '프로젝트명이 변경되었습니다', d => { const p = byId(d, pid); if (p) { p.projectName = name; p.updatedAt = nowStr(); } }, () => { state.openStep = null; renderProject(findProject(pid)); });
+        return;
+      }
+      const slot = $('#regSlot').value;
+      if (old) { // already registered: keep its records, change the place only (출하완료 is reopened first)
+        const place = () => setSlot(findProject(old.id), slot, closeModal);
+        if (old.state !== 'shipped') { place(); return; }
+        confirmBox('출하완료 프로젝트입니다', `${name}\n진행중으로 복원하고 ${slotName(slot)}에 배치할까요?`).then(ok => { if (ok) mutate({ action: 'restore', projectId: old.id }, '', d => { const p = byId(d, old.id); if (p) p.state = 'active'; }, place); });
+        return;
+      }
+      const start = Number($('#regStart').value) || 1, c = checkSlot(slot, fakeProj(start));
+      if (!c.ok) return;
+      const tmp = 'tmp-' + Date.now(), last = start >= state.data.stepDefs.length;
+      mutate({ action: 'createProject', projectName: name, slot, startStep: start, force: !!c.force, _tmp: tmp }, slot && !last ? `${slotName(slot)}에 배치되었습니다` : '등록되었습니다', (d, user) => {
+        if (slot && !last) d.projects.forEach(x => { if (x.state === 'active' && Number(x.slot) === Number(slot)) x.slot = null; });
+        d.projects.push({
+          id: tmp, slot: slot && !last ? Number(slot) : null, projectName: name, state: last ? 'shipped' : 'active', summaryProgress: '', summaryIssue: '',
+          createdAt: nowStr(), createdBy: user, updatedAt: nowStr(), updatedBy: user,
+          steps: d.stepDefs.map(s => ({ stepNo: s.no, stepName: s.name, status: startDone(s.no, start, d.stepDefs.length) ? '완료' : '대기', startDate: '', endDate: '', owner: '', progress: '', issue: '', fileRequired: s.file, fileCount: '', fileCheckedAt: '', updatedAt: '', updatedBy: '' })),
+        });
+      }, () => { state.openStep = null; if (at) closeModal(); else renderProject(findProject(tmp)); });
+    });
+    if (Backlog.rows) draw(); else fetchAll(false);
+    setTimeout(() => { if (alive()) $('#q').focus(); }, 60);
+  }
+  function unplaceDev(p) {
+    if (!p || !p.slot) return;
+    confirmBox('배치를 해제할까요?', `${p.projectName} : ${slotName(p.slot)} → 미배치\n(공정 기록은 그대로 남습니다)`).then(ok => { if (ok) setSlot(p, ''); });
+  }
+
   function openSlotPicker(slot) {
+    if (DEV) { openPickerDev({ slot }); return; }
     state.openProjectId = null;
     const pack = isPack(slot);
     // equipment slot: unplaced projects / pack slot: any active project at step >= 11 not already in a pack
@@ -1394,6 +1492,7 @@
       const j = await apiGet({ action: 'refRows', refresh: manual ? '1' : '0' });
       SY.rows = j.rows; SY.at = new Date().toTimeString().slice(0, 8);
       if (DEV && state.data) { renderBoard(); fitPlan(); } // 개발 cards show TYPE from the reference sheet
+      if (DEV && !Backlog.rows && activeProjects().some(p => p.slot && !SY.rows.some(r => r.name === p.projectName))) Backlog.load(apiGet).then(() => { renderBoard(); fitPlan(); }).catch(() => { /* TYPE badge only */ });
       if (manual) toast('참조 시트를 다시 불러왔습니다');
     } catch (e) { toast('참조 시트 불러오기 실패: ' + e.message, true); }
     SY.loading = false; renderSync();
@@ -1699,6 +1798,7 @@
 
   const onCardClick = e => {
     const c = e.target.closest('.card'); if (!c) return;
+    if (DEV && c.dataset.pid && e.target.closest('[data-un]')) { unplaceDev(findProject(c.dataset.pid)); return; }
     if (c.dataset.note) { if (ALL()) viewNote(c.dataset.note); else openNote(c.dataset.note); return; }
     if (c.dataset.pid) { state.openStep = null; openProj(findProject(c.dataset.pid)); }
     else if (c.dataset.slot && !ALL()) openSlotPicker(Number(c.dataset.slot));
@@ -1925,6 +2025,7 @@
         state.openStep = n;
       });
     }
+    if (id === 'mUnslot') { e.preventDefault(); unplaceDev(findProject(pid)); return; }
     if (id === 'removeBtn') removeProject(findProject(pid));
     if (id === 'editBtn') openPicker({ edit: findProject(pid) });
     if (id === 'restoreBtn') {
@@ -2224,6 +2325,7 @@
       get(p) {
         if (p.action === 'projectNames') return wait({ ok: true, names });
         if (p.action === 'history') { const acts = String(p.actions || '').split(',').filter(Boolean); return wait({ ok: true, rows: history.filter(r => (!p.projectId || r.projectId === p.projectId) && (!acts.length || acts.includes(r.action))) }); }
+        if (p.action === 'backlog') return wait({ ok: true, srcs: ['SYSTEM', '편성대기', 'HISTORY'], at: now(), rows: refRows.map(r => [0, r.name, r.type, '', '', r.cat || '양산']).concat([[1, '18CH #11', '18CH', '', '성남', '개발'], [1, 'MISC-12CH PROCESS #7', '12CH PROCESS', '2027-05-10', '', '양산'], [2, 'YB81-007', '8CH-L3', '2025-12-26', '', '']]) });
         if (p.action === 'refRows') return wait({ ok: true, rows: refRows });
         if (p.action === 'fatGraph') { const g = (window.__demoGraphs || {})[[p.id, p.track, p.no, p.hand].join('|')]; return g ? wait({ ok: true, name: 'demo.png', updatedAt: now(), data: g }) : wait({ ok: false, error: '업로드된 그래프가 없습니다.' }); }
         if (p.action === 'board') return wait({ ok: true, board: JSON.parse(JSON.stringify(board)), refs: JSON.parse(JSON.stringify(refs)) });

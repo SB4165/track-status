@@ -1232,3 +1232,9 @@ button.stat:hover .k .go { opacity: 1; color: var(--accent); }
 .vib-mx .vc b { font-size: 24px; font-variant-numeric: tabular-nums; color: var(--text-3); } .vib-mx .vc.on b { color: #0e7490; }
 .vib-mx .vc small { font-size: 11.5px; color: var(--text-2); overflow-wrap: anywhere; }
 #vbTbl { margin-top: 12px; min-width: 0; } .vib-grid > * { min-width: 0; } #vbInfo { margin-top: 12px; }
+
+/* v81 (개발): 카드에서 배치 해제 · 직접 입력 항목 */
+.card .unp { flex: none; display: inline-grid; place-items: center; width: 1.9em; height: 1.9em; margin-left: auto; border-radius: 6px; color: var(--text-3); cursor: pointer; }
+.unp svg { width: 1.2em; height: 1.2em; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; } .card .unp:hover { background: var(--danger); color: #fff; }
+.search-list button.man { color: var(--accent); font-weight: 700; }
+@media (max-width: 900px) { .plan .card .unp { display: none; } }
