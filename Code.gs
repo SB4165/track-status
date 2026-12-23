@@ -163,7 +163,7 @@ const SHEETS = {
   Projects: ['id', 'slot', 'projectName', 'state', 'summaryProgress', 'summaryIssue', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'],
   Steps:    ['projectId', 'stepNo', 'stepName', 'status', 'startDate', 'endDate', 'owner', 'progress', 'issue', 'fileRequired', 'fileCount', 'fileCheckedAt', 'updatedAt', 'updatedBy'],
   Notes:    ['id', 'content', 'updatedAt', 'updatedBy', 'style'],
-  Measures: ['projectId', 'stepNo', 'x1', 'x2', 'updatedAt', 'updatedBy', 'detail'], // detail = 진동 LONG/SHORT/LEFT/RIGHT JSON
+  Measures: ['projectId', 'stepNo', 'x1', 'x2', 'updatedAt', 'updatedBy', 'detail'], // detail = 진동 LONG/LEFT · SHORT/RIGHT JSON
   Checks:   ['projectId', 'stepNo', 'checks', 'updatedAt', 'updatedBy'],
   MfgSteps: ['projectId', 'stepNo', 'stepName', 'status', 'startDate', 'endDate', 'owner', 'progress', 'issue', 'fileRequired', 'fileCount', 'fileCheckedAt', 'updatedAt', 'updatedBy'],
   History:  ['at', 'by', 'action', 'projectId', 'projectName', 'slot', 'stepNo', 'stepName', 'status', 'startDate', 'endDate', 'owner', 'progress', 'issue', 'detail'],
@@ -790,8 +790,8 @@ function saveMeasure_(b) {
 }
 
 // 진동 측정값 detail: keep only numeric-looking values and short file labels
-// keys: L=LONG, S=SHORT, LT=LEFT, RT=RIGHT (파일명 구분 그대로)
-const VIB_KEYS = [['L', 'LONG'], ['S', 'SHORT'], ['LT', 'LEFT'], ['RT', 'RIGHT']];
+// keys: L=LONG/LEFT, S=SHORT/RIGHT (LT/RT = v79 이전 LEFT/RIGHT 별도 기록, 읽기 호환용)
+const VIB_KEYS = [['L', 'LONG/LEFT'], ['S', 'SHORT/RIGHT'], ['LT', 'LEFT'], ['RT', 'RIGHT']];
 function vibClean_(v) {
   const o = {};
   ['x1', 'x2'].forEach(h => { const src = v[h] || {}; o[h] = {};
