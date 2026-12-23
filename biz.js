@@ -89,9 +89,10 @@
     const d = S.data;
     if (b.action === 'assign') {
       if (!b.cid) b.cid = cid('BP');
-      const n = d.slots[b.plant];
-      if (n && !b.slot) { const used = {}; d.projects.forEach(p => { if (p.plant === b.plant && p.slot && p.name !== b.name) used[p.slot] = 1; }); for (let i = 1; i <= n; i++) if (!used[i]) { b.slot = i; break; } }
-      if (n && !b.slot) throw new Error(TABN[b.plant] + '에 빈 칸이 없습니다.');
+      const n = d.slots[b.plant], rz = b.zone === 'robot', from = rz ? n + 1 : 1, to = rz ? n + ((d.robots || {})[b.plant] || 0) : n;
+      if (n && !b.slot) { const used = {}; d.projects.forEach(p => { if (p.plant === b.plant && p.slot && p.name !== b.name) used[p.slot] = 1; }); for (let i = from; i <= to; i++) if (!used[i]) { b.slot = i; break; } }
+      if (n && !b.slot) throw new Error(TABN[b.plant] + (rz ? ' 로봇 배치존' : '') + '에 빈 칸이 없습니다.');
+      const r = Backlog.find(b.name) || d.refs.find(x => x.name === b.name); if (r) { b.type = r.type; b.ship = r.ship; }
       b.force = true;
     }
     if (b.action === 'saveIssue' && !b.issue.id) { b.issue.cid = cid('BI'); b.acid = cid('BA'); }
@@ -111,7 +112,7 @@
         const n = d.slots[b.plant];
         if (n) P.forEach(p => { if (p.plant === b.plant && p.slot === b.slot && p.name !== b.name) { p.plant = ''; p.slot = null; } });
         let p = P.find(x => x.name === b.name);
-        if (!p) { const r = ref(b.name); p = { id: b.cid, name: b.name, type: r.type || '', ship: r.ship || '', shipMode: '' }; P.push(p); }
+        if (!p) { const r = ref(b.name), sd = r.ship || b.ship || ''; p = { id: b.cid, name: b.name, type: r.type || b.type || '', ship: sd, shipMode: sd && sd < today ? 'active' : '' }; P.push(p); }
         p.plant = b.plant; p.slot = n ? b.slot : null; ship(p);
         d.projects = P.filter(x => x.plant); break;
       }
@@ -173,7 +174,13 @@
   window.addEventListener('beforeunload', e => { if (Q.ops.length) { e.preventDefault(); e.returnValue = ''; } });
 
   // ===================== data helpers =====================
-  const D = () => S.data || { projects: [], issues: [], actions: [], refs: [], lists: { causes: [], blames: {} }, users: [], slots: { 1: 15, 2: 6, 3: 10 }, today: ymd(new Date()) };
+  const D = () => S.data || { projects: [], issues: [], actions: [], refs: [], lists: { causes: [], blames: {} }, users: [], slots: { 1: 15, 2: 6, 3: 15 }, robots: { 1: 5 }, today: ymd(new Date()) };
+  // 로봇 배치존 (1공장): numbered after the equipment slots, 16-20 = 로봇 1-5
+  const robotN = t => (D().robots || {})[t] || 0;
+  const slotMax = t => (D().slots[t] || 0) + robotN(t);
+  const slotLb = (t, s) => (s > (D().slots[t] || 0) ? '로봇 ' + (s - D().slots[t]) + '번' : s + '번');
+  const slotNo = (t, s) => (s > D().slots[t] ? 'R' + (s - D().slots[t]) : s);
+  const slotOpts = (t, cur) => Array.from({ length: slotMax(t) }, (_, i) => `<option value="${i + 1}" ${cur === i + 1 ? 'selected' : ''}>${slotLb(t, i + 1)}</option>`).join('');
   function ymd(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
   const md = (s) => (s ? s.slice(5).replace('-', '/') : '');
   const parse = (s) => { const [y, m, d] = String(s).split('-').map(Number); return new Date(y, (m || 1) - 1, d || 1); };
@@ -306,7 +313,8 @@
   const legend = () => `<div class="bz-legend">${['delay', 'todo', 'doing', 'hold'].map(k => `<span><i class="${ST[k][1]}"></i>${ST[k][0]}</span>`).join('')}</div>`;
   function kpiCard(t, list) {
     const o = stats(list); const pl = D().projects.filter(p => p.plant === t && p.slot);
-    const sub = D().slots[t] ? `배치 ${pl.length} / ${D().slots[t]}칸` : '수기 입력';
+    const nr = robotN(t), pr = pl.filter(p => p.slot > D().slots[t]).length;
+    const sub = D().slots[t] ? `배치 ${pl.length - pr} / ${D().slots[t]}칸${nr ? ` · 로봇 ${pr} / ${nr}` : ''}` : '수기 입력';
     return `<button class="bz-kpi" data-go="${t}"><div class="hd"><b>${TABN[t]}</b><span>${sub}</span></div>
       <div class="nums"><div><small>미결</small><strong>${o.open}</strong></div><div><small>지연</small><strong class="${o.delay ? 'red' : 'mute'}">${o.delay}</strong></div>
       <div class="wk">이번 주 신규 <b>${o.wNew}</b><br>이번 주 완료 <b class="grn">${o.wDone}</b></div></div>${bar(o)}</button>`;
@@ -348,54 +356,57 @@
     const ps = D().projects.filter(p => p.plant === t && p.slot && (S.incShip || !p.shipped));
     const by = {}; ps.forEach(p => { by[p.slot] = p; });
     const info = (p) => { const rs = all.filter(r => r.project === p.name); const op = rs.filter(r => r.open); return { rs, op, d: op.filter(r => r.delay).length }; };
-    const cnt = { all: n, delay: 0, open: 0, none: 0 };
+    const nr = robotN(t), pr = ps.filter(p => p.slot > n).length;
+    const cnt = { all: n + nr, delay: 0, open: 0, none: 0 };
     ps.forEach(p => { const x = info(p); if (x.d) cnt.delay++; if (x.op.length) cnt.open++; else cnt.none++; });
-    return { all, o, n, ps, by, info, cnt };
+    return { all, o, n, nr, pr, ps, by, info, cnt };
   }
   function cardHTML(p, s, x, cap) {
     const c = { delay: 0, todo: 0, doing: 0, hold: 0, done: 0 }; x.rs.forEach(r => { c[r.sk]++; });
     const recent = x.op.slice().sort((a, b) => (b.delay - a.delay) || (b.date || '').localeCompare(a.date || '')).slice(0, 3);
     const tag = cap ? 'div' : 'button';
     return `<${tag} class="bz-card ${x.d ? 'warn' : ''} ${p.shipped ? 'ship' : ''}" ${cap ? '' : `data-pid="${p.id}"`}>
-        <div class="hd"><span class="no">${s}</span><div class="nm"><b>${esc(p.name)}</b><small>${esc(p.type)}${p.shipped ? ' · <em>출하</em>' : ''}</small></div>${x.op.length ? `<span class="cnt ${x.d ? 'red' : ''}" title="미결 이슈">${x.op.length}</span>` : ''}</div>
+        <div class="hd"><span class="no ${s > D().slots[p.plant] ? 'rb' : ''}">${slotNo(p.plant, s)}</span><div class="nm"><b>${esc(p.name)}</b><small>${esc(p.type)}${p.shipped ? ' · <em>출하</em>' : ''}</small></div>${x.op.length ? `<span class="cnt ${x.d ? 'red' : ''}" title="미결 이슈">${x.op.length}</span>` : ''}${cap ? '' : `<span class="unp" role="button" data-un="${p.id}" title="배치 해제" aria-label="배치 해제"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></span>`}</div>
         <div class="cs">${['delay', 'todo', 'doing', 'hold', 'done'].filter(k => c[k]).map(k => `<span class="pill ${ST[k][1]}">${ST[k][0]} ${c[k]}</span>`).join('') || '<span class="pill st-none">이슈 0</span>'}</div>
         <div class="lines">${recent.length ? recent.map(r => `<div class="iss ${r.delay ? 'dl' : ''}"><b>${md(r.date)}</b>${esc(r.content)}</div>`).join('') : `<div class="ok">${x.rs.length ? '미결 이슈 없음' : '등록된 이슈 없음'}</div>`}</div></${tag}>`;
   }
   function plantStats(m) {
     const o = m.o;
-    return `<section class="bz-stats"><div class="stat"><div class="k">배치</div><div class="v">${m.ps.length} <small>/ ${m.n}칸</small></div></div><div class="stat"><div class="k">미결 이슈 <small class="mute">(프로젝트 ${m.cnt.open})</small></div><div class="v">${o.open}</div></div>
+    return `<section class="bz-stats"><div class="stat"><div class="k">배치</div><div class="v">${m.ps.length - m.pr} <small>/ ${m.n}칸</small>${m.nr ? ` <small class="rbn">로봇 ${m.pr} / ${m.nr}</small>` : ''}</div></div><div class="stat"><div class="k">미결 이슈 <small class="mute">(프로젝트 ${m.cnt.open})</small></div><div class="v">${o.open}</div></div>
       <div class="stat ${o.delay ? 'bad' : ''}"><div class="k">지연 <small class="mute">(프로젝트 ${m.cnt.delay})</small></div><div class="v">${o.delay}</div></div><div class="stat"><div class="k">이번 주 신규 / 완료</div><div class="v">${o.wNew} <small>/</small> <span class="grn">${o.wDone}</span></div></div></section>`;
   }
   const capBtnHTML = (t) => `<button class="btn cap-skip bz-capb" data-cap="${t}" title="이 탭을 잘림 없이 한 장의 이미지로 (클립보드 복사, 안 되면 PNG 저장)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/></svg>화면 캡처</button>`;
   function renderPlant(v, t) {
     const m = plantModel(t);
     const chips = [['all', '전체'], ['delay', '지연 있음'], ['open', '미결 있음'], ['none', '미결 없음']];
-    let cards = '';
-    for (let s = 1; s <= m.n; s++) {
-      const p = m.by[s];
-      if (!p) { if (S.chip === 'all') cards += `<button class="bz-card empty" data-slot="${s}"><span class="no">${s}</span><span>＋ 프로젝트 배치</span></button>`; continue; }
+    let cards = '', robots = '';
+    for (let s = 1; s <= m.n + m.nr; s++) {
+      const p = m.by[s], rb = s > m.n;
+      const put = h => { if (rb) robots += h; else cards += h; };
+      if (!p) { if (S.chip === 'all') put(`<button class="bz-card empty ${rb ? 'rb' : ''}" data-slot="${s}"><span class="no">${slotNo(t, s)}</span><span>＋ ${rb ? '로봇' : '프로젝트'} 배치</span></button>`); continue; }
       const x = m.info(p);
       if ((S.chip === 'delay' && !x.d) || (S.chip === 'open' && !x.op.length) || (S.chip === 'none' && x.op.length)) continue;
-      cards += cardHTML(p, s, x);
+      put(cardHTML(p, s, x));
     }
     v.innerHTML = `${plantStats(m)}
       <div class="bz-tools"><div class="chips">${chips.map(([k, l]) => `<button class="chip ${S.chip === k ? 'on' : ''}" data-chip="${k}">${l}<b>${m.cnt[k]}</b></button>`).join('')}</div><label class="ck"><input type="checkbox" data-opt="incShip" ${S.incShip ? 'checked' : ''}> 출하 장비 포함</label><span class="bz-hint grow">출하일이 지난 장비는 자동으로 빠집니다 · 카드를 누르면 이슈 목록</span>${capBtnHTML(t)}</div>
-      ${legend()}<section class="bz-cards g${t}" id="bzCards">${cards || '<div class="bz-empty">조건에 맞는 장비가 없습니다</div>'}</section>`;
+      ${legend()}<section class="bz-cards g${t}" id="bzCards">${cards || '<div class="bz-empty">조건에 맞는 장비가 없습니다</div>'}</section>${m.nr && (robots || S.chip === 'all') ? `<h3 class="bz-zone">로봇 배치존 <span>${m.pr} / ${m.nr}칸</span></h3><section class="bz-cards g${t} rbz">${robots}</section>` : ''}`;
     v.querySelectorAll('[data-chip]').forEach(b => b.onclick = () => { S.chip = b.dataset.chip; render(); });
     v.querySelectorAll('[data-opt]').forEach(c => c.onchange = () => { S[c.dataset.opt] = c.checked; render(); });
-    v.querySelectorAll('[data-pid]').forEach(b => b.onclick = () => openProject(b.dataset.pid));
+    v.querySelectorAll('[data-pid]').forEach(b => b.onclick = e => { const u = e.target.closest('[data-un]'); if (u) unplace(D().projects.find(p => p.id === u.dataset.un)); else openProject(b.dataset.pid); });
     v.querySelectorAll('[data-slot]').forEach(b => b.onclick = () => openAssign(t, Number(b.dataset.slot)));
     fitCards();
   }
   // cards fill the window: height = free space below the grid / number of rows (min 170px)
   function fitCards() {
-    const g = $('#bzCards'); if (!g || matchMedia('(max-width:760px)').matches) { if (g) g.style.removeProperty('--ch'); return; }
+    const g = $('#bzCards'); if (!g || matchMedia('(max-width:760px)').matches) { $$('.bz-cards').forEach(x => x.style.removeProperty('--ch')); return; }
     const cols = getComputedStyle(g).gridTemplateColumns.split(' ').filter(Boolean).length || 1;
     const k = g.querySelectorAll('.bz-card').length; if (!k) return;
-    const rowsN = Math.ceil(k / cols), gap = 14;
-    const free = window.innerHeight - (g.getBoundingClientRect().top + window.scrollY) - 18;
+    const rz = $('#bzView .rbz'), kr = rz ? rz.querySelectorAll('.bz-card').length : 0;
+    const rowsN = Math.ceil(k / cols) + Math.ceil(kr / cols), gap = 14;
+    const free = window.innerHeight - (g.getBoundingClientRect().top + window.scrollY) - 18 - (rz ? 34 : 0);
     const h = Math.max(176, Math.min(340, Math.floor((free - gap * (rowsN - 1)) / rowsN)));
-    g.style.setProperty('--ch', h + 'px');
+    $$('#bzView .bz-cards').forEach(x => x.style.setProperty('--ch', h + 'px'));
   }
   window.addEventListener('resize', () => { clearTimeout(fitCards.t); fitCards.t = setTimeout(fitCards, 120); });
   function renderManual(v, t) {
@@ -611,7 +622,12 @@
     const f = n => box.querySelector(`[name=${n}]`);
     const L = D().lists || { causes: [], blames: {} };
     f('cause').onchange = () => { const bl = L.blames[f('cause').value] || []; f('blame').innerHTML = `<option value="">${bl.length ? '선택' : '목록 없음'}</option>` + bl.map(b => `<option>${esc(b)}</option>`).join(''); };
-    f('project').onchange = () => { const r = refByName()[f('project').value.trim()]; if (r && !f('type').value) f('type').value = r.type; };
+    const fillType = () => { const v = f('project').value.trim(), r = refByName()[v] || Backlog.find(v); if (r && !f('type').value) f('type').value = r.type; };
+    f('project').onchange = fillType;
+    if (!preset) { // suggestions = the whole BACKLOG (every year), loaded once
+      const dl = $('#bzProjL', box), fill = () => { if (dl && dl.isConnected && Backlog.rows) dl.innerHTML = Backlog.rows.map(r => `<option value="${esc(r.name)}">${esc([r.type, r.src === 'SYSTEM' ? '' : r.src].filter(Boolean).join(' · '))}</option>`).join(''); };
+      if (Backlog.rows) fill(); else f('project').addEventListener('focus', () => { Backlog.load(apiGet).then(() => { fill(); if (f('project').value) fillType(); }).catch(() => { /* 성남 list stays; typing works */ }); }, { once: true });
+    }
     const pq = []; bindPhotos(box, pq);
     $('[data-add]', box).onclick = async () => {
       const issue = { tab: t }; ['date', 'project', 'type', 'content', 'cause', 'blame', 'owner', 'due'].forEach(k => { issue[k] = f(k).value.trim(); });
@@ -665,11 +681,11 @@
     const p = D().projects.find(x => x.id === pid); if (!p) return;
     S.openProject = pid; S.openIssue = null;
     const rs = rows().filter(r => r.project === p.name).sort((a, b) => (a.open === b.open ? (b.date || '').localeCompare(a.date || '') : a.open ? -1 : 1));
-    const n = D().slots[p.plant] || 0;
-    $('#mSlot').textContent = `${TABN[p.plant]}${p.slot ? ' ' + p.slot + '번' : ''}${p.ship ? ' · 출하일 ' + p.ship : ''}${p.shipped ? ' · 출하' : ''}`;
+    const n = slotMax(p.plant);
+    $('#mSlot').textContent = `${TABN[p.plant]}${p.slot ? ' ' + slotLb(p.plant, p.slot) : ''}${p.ship ? ' · 출하일 ' + p.ship : ''}${p.shipped ? ' · 출하' : ''}`;
     $('#mTitle').innerHTML = `${esc(p.name)} <small class="mute">${esc(p.type)}</small>`;
     $('#mBody').innerHTML = `<div class="bz-row wr">
-        ${n ? `<label class="bz-f inl"><span>칸 이동</span><select id="pSlot">${Array.from({ length: n }, (_, i) => `<option value="${i + 1}" ${p.slot === i + 1 ? 'selected' : ''}>${i + 1}번</option>`).join('')}</select></label>` : ''}
+        ${n ? `<label class="bz-f inl"><span>칸 이동</span><select id="pSlot">${slotOpts(p.plant, p.slot)}</select></label>` : ''}
         <label class="bz-f inl"><span>출하 표시</span><select id="pShip"><option value="">자동 (출하일 기준)</option><option value="ship" ${p.shipMode === 'ship' ? 'selected' : ''}>수동 출하</option><option value="active" ${p.shipMode === 'active' ? 'selected' : ''}>진행으로 유지</option></select></label>
         <span class="grow"></span><button class="btn danger" id="pUn">배치 해제</button><button class="btn primary" id="pAdd">＋ 이슈 추가</button></div>
       <div id="pAddBox" class="bz-add in" hidden></div>
@@ -679,28 +695,48 @@
     $$('[data-iid]', $('#mBody')).forEach(b => b.onclick = () => openIssue(b.dataset.iid));
     const sl = $('#pSlot'); if (sl) sl.onchange = () => mutate({ action: 'moveSlot', id: p.id, slot: +sl.value }, '칸을 옮겼습니다').then(() => { if (S.openProject) openProject(p.id); });
     $('#pShip').onchange = () => mutate({ action: 'setShip', id: p.id, mode: $('#pShip').value }, '출하 표시를 바꿨습니다').then(() => { if (S.openProject) openProject(p.id); });
-    $('#pUn').onclick = async () => { if (await confirmBox(`${p.name} 배치를 해제할까요?\n(이슈 기록은 남고, 다시 배치하면 다시 보입니다)`)) { const j = await mutate({ action: 'unassign', id: p.id }, '배치를 해제했습니다'); if (j) closeModal(); } };
+    $('#pUn').onclick = async () => { if (await unplace(p)) closeModal(); };
     $('#pAdd').onclick = () => { const b = $('#pAddBox'); b.hidden = !b.hidden; if (!b.hidden && !b.innerHTML) { b.innerHTML = addForm(p.plant, p); bindAdd(b, p.plant, p); } };
   }
+  async function unplace(p) {
+    if (!p || !(await confirmBox(`${p.name} 배치를 해제할까요?\n(이슈 기록은 남고, 다시 배치하면 다시 보입니다)`))) return null;
+    return mutate({ action: 'unassign', id: p.id }, '배치를 해제했습니다');
+  }
+  // plant '' = choose the place in the window (프로젝트 관리). Search covers the whole BACKLOG; a name that is not there can be typed in.
   function openAssign(plant, slot) {
-    const taken = {}; D().projects.forEach(p => { if (p.plant) taken[p.name] = p; });
-    const today = D().today;
-    open2(`${TABN[plant]} ${slot ? slot + '번 ' : ''}프로젝트 배치`, `<div class="search wide"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><input type="search" id="asQ" placeholder="성남 프로젝트 검색 (PROJECT NO. · TYPE)"></div>
-      <label class="ck"><input type="checkbox" id="asShip"> 출하일 지난 프로젝트도 보기</label><div class="search-list" id="asL"></div>
-      <div class="bz-row end"><button class="btn" data-x>취소</button></div>`);
+    const taken = {}; D().projects.forEach(p => { if (p.plant) taken[Backlog.norm(p.name)] = p; });
+    const site = {}; D().refs.forEach(r => { site[r.name] = 1; });
+    const places = ['1', '2', '3'].map(t => [t, TABN[t]]).concat(robotN('1') ? [['1r', TABN['1'] + ' 로봇 배치존']] : []);
+    open2(plant ? `${TABN[plant]} ${slot ? slotLb(plant, slot) + ' ' : ''}프로젝트 배치` : '프로젝트 배치', `${plant ? '' : `<label class="bz-f inl"><span>배치할 곳</span><select id="asP">${places.map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></label>`}
+      <div class="search wide"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><input type="search" id="asQ" placeholder="프로젝트 검색 · 직접 입력 (PROJECT NO. · TYPE)" autocomplete="off"></div>
+      <div class="bz-hint as-m" id="asM"></div><div class="search-list" id="asL"></div>
+      <div class="as-man" id="asMan" hidden><b>직접 입력</b><span id="asN"></span><input class="bz-in" id="asT" placeholder="TYPE (선택)" maxlength="60"><button class="btn primary" id="asGo">배치</button>
+        <p class="bz-hint">BACKLOG에 없는 이름입니다. 부적합 관리대장의 프로젝트명과 똑같아야 이슈가 자동 연동됩니다.</p></div>
+      <div class="bz-row"><button class="btn" id="asR">목록 새로고침</button><span class="grow"></span><button class="btn" data-x>취소</button></div>`);
+    let busy = false;
+    const alive = () => !!$('#asL');
     const draw = () => {
-      const q = $('#asQ').value.trim().toUpperCase(), sh = $('#asShip').checked;
-      const list = D().refs.filter(r => (sh || !(r.ship && r.ship < today)) && (!q || (r.name + ' ' + r.type).toUpperCase().includes(q))).slice(0, 80);
-      $('#asL').innerHTML = list.map(r => { const tk = taken[r.name]; return `<button data-as="${esc(r.name)}"><span><b>${esc(r.name)}</b> <small>${esc(r.type)}</small></span><small>${tk ? TABN[tk.plant] + (tk.slot ? ' ' + tk.slot + '번' : '') : r.ship ? '출하 ' + r.ship : ''}</small></button>`; }).join('') || '<div class="none">검색 결과가 없습니다</div>';
+      if (!alive()) return;
+      const q = $('#asQ').value.trim(), r = Backlog.search(Backlog.rows || D().refs, q, x => site[x.name] && !(x.ship && x.ship < D().today), 80);
+      $('#asL').innerHTML = r.list.map(x => { const tk = taken[Backlog.norm(x.name)]; return `<button data-as="${esc(x.name)}"><span><b>${esc(x.name)}</b> <small>${esc(x.type)}</small></span><small>${tk ? TABN[tk.plant] + (tk.slot ? ' ' + slotLb(tk.plant, tk.slot) : '') + ' 배치중' : Backlog.meta(Object.assign({ src: 'SYSTEM' }, x))}</small></button>`; }).join('') || '<div class="none">검색 결과가 없습니다</div>';
+      $('#asM').textContent = busy ? 'BACKLOG 전체 목록을 불러오는 중… (성남 프로젝트 먼저 표시)' : Backlog.rows ? `BACKLOG 전체 ${Backlog.rows.length}건 중 ${r.total}건${r.total > r.list.length ? ` · 앞 ${r.list.length}건 표시, 검색해서 좁혀 주세요` : ''}${Backlog.at ? ' · ' + Backlog.at + ' 기준' : ''}` : '전체 목록을 불러오지 못해 성남 프로젝트만 표시합니다';
+      const known = q && ((Backlog.rows || D().refs).some(x => Backlog.norm(x.name) === Backlog.norm(q)) || taken[Backlog.norm(q)]);
+      $('#asMan').hidden = !q || !!known || busy; $('#asN').textContent = q;
     };
-    $('#asQ').oninput = draw; $('#asShip').onchange = draw; draw(); setTimeout(() => $('#asQ').focus(), 30);
-    $('#asL').onclick = async e => {
-      const b = e.target.closest('[data-as]'); if (!b) return;
-      const name = b.dataset.as, tk = taken[name];
-      if (tk && !(await confirmBox(`${name}은(는) ${TABN[tk.plant]}${tk.slot ? ' ' + tk.slot + '번' : ''}에 배치되어 있습니다.\n${TABN[plant]}${slot ? ' ' + slot + '번' : ''}로 옮길까요?`))) return;
+    const fetchAll = refresh => { busy = true; draw(); Backlog.load(apiGet, refresh).then(() => { if (refresh && alive()) toast('BACKLOG 목록을 새로 불러왔습니다'); }).catch(e => { if (alive()) toast('목록 불러오기 실패: ' + e.message, true); }).finally(() => { busy = false; draw(); }); };
+    const go = async (name, type) => {
+      const v = plant || $('#asP').value, pl = v[0], zone = v === '1r' ? 'robot' : '';
+      const tk = taken[Backlog.norm(name)]; if (tk) name = tk.name;
+      const to = TABN[pl] + (slot ? ' ' + slotLb(pl, slot) : zone ? ' 로봇 배치존' : '');
+      if (tk && !(await confirmBox(`${name}은(는) ${TABN[tk.plant]}${tk.slot ? ' ' + slotLb(tk.plant, tk.slot) : ''}에 배치되어 있습니다.\n${to}(으)로 옮길까요?`))) return;
       close2(true);
-      await mutate({ action: 'assign', name, plant, slot }, `${name} 배치 완료${D().slots[plant] ? ' · 이슈 연동' : ''}`);
+      await mutate({ action: 'assign', name, plant: pl, slot, zone, type: type || '' }, `${name} → ${to} 배치 완료`);
     };
+    $('#asQ').oninput = draw; $('#asR').onclick = () => fetchAll(true);
+    $('#asL').onclick = e => { const b = e.target.closest('[data-as]'); if (b) go(b.dataset.as); };
+    $('#asGo').onclick = () => go($('#asQ').value.trim().replace(/\s+/g, ' ').slice(0, 80), $('#asT').value.trim());
+    if (Backlog.rows) draw(); else fetchAll(false);
+    setTimeout(() => { if (alive()) $('#asQ').focus(); }, 30);
   }
 
   // ---------- issue detail ----------
@@ -777,27 +813,30 @@
     const cnt = {}; live.forEach(r => { cnt[r.project] = (cnt[r.project] || 0) + 1; });
     const list = D().refs.map(r => { const p = pm[r.name]; return { name: r.name, type: r.type, ship: r.ship, p, plant: p ? p.plant : '', slot: p ? p.slot : null, shipped: p ? p.shipped : !!(r.ship && r.ship < today), open: cnt[r.name] || 0 }; })
       .filter(x => S.pmAll || x.plant || !x.shipped);
+    const inRef = refByName(); // placed projects outside the 성남 list (other BACKLOG rows, typed names)
+    D().projects.forEach(p => { if (!inRef[p.name]) list.push({ name: p.name, type: p.type, ship: p.ship, p, plant: p.plant, slot: p.slot, shipped: p.shipped, open: cnt[p.name] || 0 }); });
     const assigned = D().projects.length;
-    v.innerHTML = `<section class="bz-sec"><div class="bz-sh"><h3>성남 프로젝트 배치</h3><span>참조 시트(BACKLOG SYSTEM) 사업장 = 성남 · ${D().refs.length}건 · 배치 ${assigned}건</span></div>
-      <div class="bz-tools"><label class="ck"><input type="checkbox" id="pmAll" ${S.pmAll ? 'checked' : ''}> 출하일 지난 미배치 프로젝트도 보기</label><span class="grow"></span>${DEMO ? '' : '<button class="btn" id="pmSync" title="1·2·3공장에 배치된 프로젝트의 이슈를 지금 가져옵니다 (평소에는 매 정각 자동)">이슈 지금 연동</button>'}</div><div id="gPm"></div>
-      <p class="bz-hint">· 1·2·3공장(15·6·10칸)에 배치하면 두 부적합 관리대장(수입/공정, 품질검수(제조))에서 해당 프로젝트 이슈를 매 정각 가져옵니다 (조치사항이 자체처리·정상진행인 건 제외) · 수입검사 이슈는 수입검사 탭에서 직접 입력 · 출하일(Factory Out Date)이 지나면 자동 출하 처리 (프로젝트 창에서 바꿀 수 있음)</p></section>`;
+    v.innerHTML = `<section class="bz-sec"><div class="bz-sh"><h3>성남 프로젝트 배치</h3><span>BACKLOG(SYSTEM · 편성대기) 사업장 = 성남 · ${D().refs.length}건 · 배치 ${assigned}건</span></div>
+      <div class="bz-tools"><label class="ck"><input type="checkbox" id="pmAll" ${S.pmAll ? 'checked' : ''}> 출하일 지난 미배치 프로젝트도 보기</label><span class="grow"></span><button class="btn primary" id="pmAdd" title="BACKLOG 전체 검색 또는 직접 입력">＋ 프로젝트 배치</button>${DEMO ? '' : '<button class="btn" id="pmSync" title="1·2·3공장에 배치된 프로젝트의 이슈를 지금 가져옵니다 (평소에는 매 정각 자동)">이슈 지금 연동</button>'}</div><div id="gPm"></div>
+      <p class="bz-hint">· 1공장(15칸 + 로봇 배치존 5칸) · 2공장(6칸) · 3공장(15칸)에 배치하면 두 부적합 관리대장(수입/공정, 품질검수(제조))에서 해당 프로젝트 이슈를 매 정각 가져옵니다 (조치사항이 자체처리·정상진행인 건 제외) · 수입검사 이슈는 수입검사 탭에서 직접 입력 · 출하일(Factory Out Date)이 지나면 자동 출하 처리 (프로젝트 창에서 바꿀 수 있음)</p></section>`;
     $('#pmAll').onchange = () => { S.pmAll = $('#pmAll').checked; render(); };
+    $('#pmAdd').onclick = () => openAssign('', 0);
     const sy = $('#pmSync'); if (sy) sy.onclick = () => mutate({ action: 'sync' }, '이슈 연동을 마쳤습니다');
     const plantSel = x => `<select class="pm-pl" data-n="${esc(x.name)}" aria-label="공장"><option value="">미배치</option>${['1', '2', '3'].map(t => `<option value="${t}" ${x.plant === t ? 'selected' : ''}>${TABN[t]}</option>`).join('')}</select>`;
-    const slotSel = x => (D().slots[x.plant] ? `<select class="pm-sl" data-n="${esc(x.name)}" aria-label="칸">${Array.from({ length: D().slots[x.plant] }, (_, i) => `<option value="${i + 1}" ${x.slot === i + 1 ? 'selected' : ''}>${i + 1}번</option>`).join('')}</select>` : '<span class="mute">-</span>');
+    const slotSel = x => (D().slots[x.plant] ? `<select class="pm-sl" data-n="${esc(x.name)}" aria-label="칸">${slotOpts(x.plant, x.slot)}</select>` : '<span class="mute">-</span>');
     Grid($('#gPm'), { key: 'pm', rows: list, defSort: { k: 'plant', dir: 1 }, file: '비즈타워_프로젝트',
       cols: [
         { k: 'name', label: 'PROJECT NO.', w: 190, get: x => x.name, html: x => `<b>${esc(x.name)}</b>` },
         { k: 'type', label: 'TYPE', w: 170, get: x => x.type },
         { k: 'ship', label: '출하일', w: 100, get: x => x.ship, html: x => (x.ship ? esc(x.ship) : '<span class="mute">미정</span>') + (x.shipped ? ' <span class="pill st-ship">출하</span>' : '') },
         { k: 'plant', label: '공장', w: 110, get: x => TABN[x.plant] || '미배치', sort: x => (x.plant ? x.plant : '9') + String(x.slot || 0).padStart(2, '0'), html: plantSel },
-        { k: 'slot', label: '칸', w: 80, get: x => (x.slot ? x.slot + '번' : ''), sort: x => x.slot || 99, html: slotSel },
+        { k: 'slot', label: '칸', w: 80, get: x => (x.slot ? slotLb(x.plant, x.slot) : ''), sort: x => x.slot || 99, html: slotSel },
         { k: 'open', label: '미결 이슈', w: 90, get: x => (x.open ? String(x.open) : ''), sort: x => x.open },
       ], card: { top: ['plant'], title: 'name' } });
     $('#gPm').addEventListener('change', async e => {
       const s = e.target; const x = list.find(y => y.name === s.dataset.n); if (!x) return;
       if (s.classList.contains('pm-pl')) {
-        if (!s.value) { if (x.p && await confirmBox(`${x.name} 배치를 해제할까요?`)) mutate({ action: 'unassign', id: x.p.id }, '배치를 해제했습니다'); else render(); return; }
+        if (!s.value) { if (!x.p || !(await unplace(x.p))) render(); return; }
         mutate({ action: 'assign', name: x.name, plant: s.value }, `${x.name} → ${TABN[s.value]}`);
       } else if (s.classList.contains('pm-sl') && x.p) mutate({ action: 'moveSlot', id: x.p.id, slot: +s.value }, '칸을 옮겼습니다');
     });
@@ -816,8 +855,10 @@
     const live = r => r.open && !r.shipped;
     if (t === '1' || t === '2' || t === '3') {
       const m = plantModel(t); let cards = '';
-      for (let s = 1; s <= m.n; s++) { const p = m.by[s]; cards += p ? cardHTML(p, s, m.info(p), true) : `<div class="bz-card empty"><span class="no">${s}</span><span>빈 칸</span></div>`; }
-      return plantStats(m) + legend() + `<section class="bz-cards g${t}">${cards}</section>`;
+      const one = s => { const p = m.by[s]; return p ? cardHTML(p, s, m.info(p), true) : `<div class="bz-card empty"><span class="no">${slotNo(t, s)}</span><span>빈 칸</span></div>`; };
+      for (let s = 1; s <= m.n; s++) cards += one(s);
+      let rb = ''; for (let s = m.n + 1; s <= m.n + m.nr; s++) rb += one(s);
+      return plantStats(m) + legend() + `<section class="bz-cards g${t}">${cards}</section>` + (rb ? `<h3 class="bz-zone">로봇 배치존 <span>${m.pr} / ${m.nr}칸</span></h3><section class="bz-cards g${t}">${rb}</section>` : '');
     }
     if (t === 'in') { const all = rows().filter(r => r.tab === 'in'), o = stats(all); return `<section class="bz-stats"><div class="stat"><div class="k">미결 이슈</div><div class="v">${o.open}</div></div><div class="stat ${o.delay ? 'bad' : ''}"><div class="k">지연</div><div class="v">${o.delay}</div></div><div class="stat"><div class="k">이번 주 신규</div><div class="v">${o.wNew}</div></div><div class="stat"><div class="k">이번 주 완료</div><div class="v grn">${o.wDone}</div></div></section>` + capIssueTable(all.filter(live)); }
     const all = rows();
@@ -883,15 +924,17 @@
     iss('manual', 'in', dd(-1), 'ECP379', 'UTILITY BOX WINDOW 탭 가공 누락', '업체불량', '유성아크릴', '이우진', dd(2), '미조치');
     iss('manual', 'in', dd(-2), 'ECP349', 'SIDE MIDDLE DOOR_R 도장 불량', '업체불량', '알파테크', '김나현', dd(-1), '조치중');
     const lists = { causes: ['제조불량', '기구설계불량', '전장설계불량', '제어설계불량', '업체불량', '기타불량'], blames: { 제조불량: ['기구', '전장', '제조1팀', '제조2팀'], 기구설계불량: ['기구설계'], 전장설계불량: ['전장설계'], 제어설계불량: ['제어설계'], 업체불량: ['알파테크', 'VP시스템', '유성아크릴', '제이케이티', '우신테크'], 기타불량: [] } };
+    const BL = [{ s: 1, name: 'MISC-12CH PROCESS #7', type: '12CH PROCESS', ship: '2027-05-10' }, { s: 1, name: '18CH #11', type: '18CH', ship: '' }, { s: 2, name: 'YB81-007', type: '8CH-L3', ship: '2025-12-26' }, { s: 2, name: 'HH-CICEM-SH61', type: 'ROBOT', ship: '2021-09-10' }];
     const boot = () => {
       const pc = {}; db.photos.forEach(p => { pc['n:' + p.issueId] = (pc['n:' + p.issueId] || 0) + 1; pc[p.actionId || 'i:' + p.issueId] = (pc[p.actionId || 'i:' + p.issueId] || 0) + 1; });
-      return JSON.parse(JSON.stringify({ ok: true, projects: db.projects.map(p => { const r = db.refs.find(x => x.name === p.name) || {}; const auto = !!(r.ship && r.ship < today); return Object.assign({}, p, { type: r.type, ship: r.ship, shipped: p.shipMode === 'ship' || (p.shipMode !== 'active' && auto), autoShip: auto }); }),
-        issues: db.issues.filter(i => !i.deleted).map(i => Object.assign({}, i, { photos: pc['n:' + i.id] || 0 })), actions: db.actions.map(a => Object.assign({}, a, { photos: pc[a.id] || 0 })), refs: db.refs, lists, users: db.users.slice(), slots: { 1: 15, 2: 6, 3: 10 }, statuses: ['미조치', '조치중', '완료', '보류'], keyRequired: false, syncedAt: today + ' 15:00', today, serverTime: today }));
+      return JSON.parse(JSON.stringify({ ok: true, projects: db.projects.map(p => { const r = db.refs.concat(BL).find(x => x.name === p.name) || {}; const auto = !!(r.ship && r.ship < today); return Object.assign({}, p, { type: r.type || p.type, ship: r.ship || '', shipped: p.shipMode === 'ship' || (p.shipMode !== 'active' && auto), autoShip: auto }); }),
+        issues: db.issues.filter(i => !i.deleted).map(i => Object.assign({}, i, { photos: pc['n:' + i.id] || 0 })), actions: db.actions.map(a => Object.assign({}, a, { photos: pc[a.id] || 0 })), refs: db.refs, lists, users: db.users.slice(), slots: { 1: 15, 2: 6, 3: 15 }, robots: { 1: 5 }, statuses: ['미조치', '조치중', '완료', '보류'], keyRequired: false, syncedAt: today + ' 15:00', today, serverTime: today }));
     };
     const now = () => { const d = new Date(); return ymd(d) + ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
     const addPh = (issueId, actionId, ps) => (ps || []).forEach(p => db.photos.push({ id: 'PH' + db.n++, issueId, actionId, name: p.name, thumb: p.thumb, data: p.data }));
     return {
       async get(p) {
+        if (p.action === 'backlog') return { ok: true, srcs: ['SYSTEM', '편성대기', 'HISTORY'], at: today, rows: db.refs.map(r => [0, r.name, r.type, r.ship, '성남', '양산']).concat(BL.map(r => [r.s, r.name, r.type, r.ship, '', ''])) };
         if (p.action === 'photos') return { ok: true, photos: db.photos.filter(x => x.issueId === p.issueId).map(x => ({ id: x.id, actionId: x.actionId, name: x.name, thumb: x.thumb })) };
         if (p.action === 'photo') { const x = db.photos.find(y => y.id === p.id); const m = x.data.match(/^data:([^;]+);base64,(.*)$/); return { ok: true, name: x.name, mime: m[1], data: m[2] }; }
         return boot();
@@ -900,7 +943,7 @@
         const P = db.projects, I = db.issues;
         if (b.action === 'checkKey') return { ok: true };
         await new Promise(r => setTimeout(r, 300)); // like a slow server
-        if (b.action === 'assign') { const ref = db.refs.find(r => r.name === b.name); let p = P.find(x => x.name === b.name); let slot = b.slot || null; if (!slot) { for (let s = 1; s <= ({ 1: 15, 2: 6, 3: 10 })[b.plant]; s++) if (!P.some(x => x.plant === b.plant && x.slot === s)) { slot = s; break; } } const occ = P.find(x => x.plant === b.plant && x.slot === slot && x.name !== b.name && slot); if (occ) { occ.plant = ''; occ.slot = null; } if (!p) { p = { id: b.cid || 'P' + db.n++, name: b.name, type: ref ? ref.type : '', shipMode: '' }; P.push(p); } p.plant = b.plant; p.slot = slot; await new Promise(r => setTimeout(r, 400)); return Object.assign(boot(), { syncSoon: true }); }
+        if (b.action === 'assign') { const ref = db.refs.find(r => r.name === b.name); let p = P.find(x => x.name === b.name); let slot = b.slot || null; if (!slot) { for (let s = 1; s <= ({ 1: 15, 2: 6, 3: 15 })[b.plant]; s++) if (!P.some(x => x.plant === b.plant && x.slot === s)) { slot = s; break; } } const occ = P.find(x => x.plant === b.plant && x.slot === slot && x.name !== b.name && slot); if (occ) { occ.plant = ''; occ.slot = null; } if (!p) { p = { id: b.cid || 'P' + db.n++, name: b.name, type: b.type || '', shipMode: '' }; P.push(p); } if (!p.plant) p.shipMode = b.ship && b.ship < today ? 'active' : ''; p.plant = b.plant; p.slot = slot; await new Promise(r => setTimeout(r, 400)); return Object.assign(boot(), { syncSoon: true }); }
         if (b.action === 'unassign') { const p = P.find(x => x.id === b.id); p.plant = ''; p.slot = null; }
         if (b.action === 'moveSlot') { const p = P.find(x => x.id === b.id); const o = P.find(x => x.plant === p.plant && x.slot === b.slot && x !== p); if (o) o.slot = p.slot; p.slot = b.slot; }
         if (b.action === 'setShip') { P.find(x => x.id === b.id).shipMode = b.mode; }
