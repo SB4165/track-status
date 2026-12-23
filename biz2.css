@@ -41,3 +41,14 @@
 .cap-t td { padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; } .cap-t tbody tr:last-child td { border-bottom: 0; } .cap-t td small { display: block; font-size: 12px; color: var(--text-2); }
 @media (max-width: 1100px) { .bz-cards, .bz-cards.g2 { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 760px) { .bz-cards, .bz-cards.g2 { grid-template-columns: 1fr; } .bz-cards .bz-card { min-height: 0; } .bz-vh { justify-content: stretch; } .bz-vh .btn { width: 100%; justify-content: center; } }
+
+/* v81: 로봇 배치존 · 카드에서 배치 해제 · 직접 입력 */
+.bz-zone { margin: 18px 0 10px; font-size: 16px; font-weight: 800; } .bz-zone span { margin-left: 6px; font-size: 13px; font-weight: 600; color: var(--text-2); }
+.bz-card .no.rb, .bz-card.empty.rb .no { background: var(--accent); color: #fff; }
+.stat .rbn { margin-left: 8px; }
+.unp { flex: none; display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; color: var(--text-3); cursor: pointer; }
+.bz-card .hd .nm { flex: 1; } .bz-card .hd .cnt { margin-left: 0; }
+.unp svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; } .unp:hover { background: var(--delay); color: #fff; }
+.as-m { margin: 8px 0 0; } #asL ~ .bz-row { margin-top: 12px; }
+.as-man { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; padding: 12px; border: 1px solid var(--accent); border-radius: 10px; }
+.as-man[hidden] { display: none; } .as-man > span { font-weight: 700; overflow-wrap: anywhere; } .as-man .bz-in { flex: 1 1 140px; min-width: 0; } .as-man p { flex-basis: 100%; margin: 0; }
