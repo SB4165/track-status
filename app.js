@@ -1640,7 +1640,7 @@
       slot = p.state !== 'active' ? '출하완료' : p.slot ? esc(slotName(p.slot)) + (ty.length ? ' [' + esc(ty.join('/')) + ']' : '') : '미배치';
       cur = `<button class="sy-link" data-open="${esc(p.id)}">${i.cur ? i.curGroup.map(s => `<span class="sy-c1">${pill(s.status)} ${s.stepNo}. ${esc(s.stepName)}</span>`).join('') : `${pill('완료')} 전 공정 완료`}</button>`;
     } else cur = '<span class="muted">관리 대상 아님</span>';
-    return `<tr class="${k !== 'wait' ? 'done' : ''} ${on ? 'on' : ''}" data-name="${n}"><td class="ck"><input type="checkbox" data-ck="${n}" ${on ? 'checked' : ''} aria-label="선택"></td><td>${idx + 1}</td><td><span class="sy-st ${k}">${r.s.t}</span></td><td>${r.d ? r.d.replace(/-/g, '.') : (String(r.ship || '').trim() ? esc(r.ship) : '<span class="muted">미정</span>')}</td><td><b>${n}</b></td>${DEV ? `<td>${esc(r.type || '')}</td><td>${esc(r.cat || '')}</td>` : `<td>${esc(r.g)}</td><td>${esc(r.type)}</td>`}<td>${start}</td><td>${slot}</td><td>${cur}</td></tr>`;
+    return `<tr class="${k !== 'wait' ? 'done' : ''} ${on ? 'on' : ''}" data-name="${n}"><td class="ck"><input type="checkbox" data-ck="${n}" ${on ? 'checked' : ''} aria-label="선택"></td><td>${idx + 1}</td><td><span class="sy-st ${k}">${r.s.t}</span></td><td>${r.d ? r.d.replace(/-/g, '.') : (String(r.ship || '').trim() ? esc(r.ship) : '<span class="muted">미정</span>')}</td><td><b>${n}</b>${r.src === '편성대기' ? '<span class="ptype">편성대기</span>' : ''}</td>${DEV ? `<td>${esc(r.type || '')}</td><td>${esc(r.cat || '')}</td>` : `<td>${esc(r.g)}</td><td>${esc(r.type)}</td>`}<td>${start}</td><td>${slot}</td><td>${cur}</td></tr>`;
   }
   function renderSync() {
     const all = syAll();
@@ -1682,7 +1682,8 @@
   function doSync(list, label) {
     list = list.filter(r => r.s.k === 'wait');
     if (!list.length) { toast('동기화할 대기 건이 없습니다', true); return; }
-    if ((label !== '선택 동기화' || list.length > 1) && !confirm(`${label}: 대기 ${list.length}건을 프로젝트 관리 탭에 등록할까요?`)) return;
+    const nw = list.filter(r => r.src === '편성대기').length;
+    if ((label !== '선택 동기화' || list.length > 1) && !confirm(`${label}: 대기 ${list.length}건을 프로젝트 관리 탭에 등록할까요?${nw ? `\n(편성대기 장비 ${nw}건 포함)` : ''}`)) return;
     const items = list.map(r => ({ name: r.name, startStep: Number(SY.start[r.name] || 1), slot: SY.slot[r.name] || '', cid: newPid() }));
     mutate({ action: 'syncProjects', items }, `${items.length}건 동기화되었습니다`, (d, user, re) => {
       const occ = {}; d.projects.forEach(x => { if (x.state === 'active' && x.slot) occ[Number(x.slot)] = true; });
@@ -2426,7 +2427,7 @@
     const snap = () => JSON.parse(JSON.stringify({ ok: true, layout, notes, ncr, ncrSyncedAt: ncrAt, projects: db.filter(p => p.state !== 'removed'), users, mfgStepDefs: DEV ? [] : OVM || MSTEPS.map((n, i) => ({ no: i + 1, name: n, file: false, par: [7, 8].includes(i + 1) ? 'M' : undefined })), stepDefs: OVQ ? OVQ : DEV ? STEPS.map((n, i) => ({ no: i + 1, name: n, file: FILE.includes(i + 1), par: [7, 8, 9, 10].includes(i + 1) ? 'A' : [3, 4, 5, 6].includes(i + 1) ? 'B' : undefined, checks: i === 6 ? ['QC시트', 'IO시트'] : undefined })) : STEPS.map((n, i) => ({ no: i + 1, name: n, file: FILE.includes(i + 1), measure: [4, 5, 6].includes(i + 1), par: [12, 13, 14, 15].includes(i + 1) ? 'A' : [4, 5, 6].includes(i + 1) ? 'B' : undefined, checks: i === 11 ? ['QC시트', 'IO시트'] : undefined, pack: i === 11 || undefined })), statuses: ['대기', '진행', '조치중', '완료', '보류', '생략'], syncExcluded: excluded }));
     const wait = (v) => new Promise(r => setTimeout(() => r(v), 600));
     const log = (b, action, p, s, detail) => history.push({ at: now(), by: b.user, action, actionLabel: ({ sync: '참조 동기화', unsync: '동기화 취소', exclude: '동기화 제외', include: '제외 해제' })[action] || action, projectId: p ? p.id : '', projectName: p ? p.projectName : '', slot: p ? (p.slot || '') : '', stepNo: s ? s.stepNo : '', stepName: s ? s.stepName : '', status: s ? s.status : '', startDate: s ? s.startDate : '', endDate: s ? s.endDate : '', owner: s ? s.owner : '', progress: s ? s.progress : '', issue: s ? s.issue : '', detail: detail || '' });
-    const refRows = names.concat(['MISC-ITR12 #1', 'MISC-EMR3 #1', 'RD-SH-13-014 MPR#1', 'RD-SH-13-014 ITR#2']).map((n, i) => (DEV ? { no: i + 1, name: n, type: ['MPR', 'ITR', 'STR', 'EMR'][i % 4], cat: '개발', ship: i < 7 ? '' : '26-10-' + String(10 + i) } : { no: i + 1, name: n, type: 'IMMERSION TRACK', ship: i < 7 ? '' : i < 12 ? '26-12-31' : '26-10-' + String(10 + i) }));
+    const refRows = names.concat(['MISC-ITR12 #1', 'MISC-EMR3 #1', 'RD-SH-13-014 MPR#1', 'RD-SH-13-014 ITR#2']).map((n, i) => (DEV ? { no: i + 1, name: n, type: ['MPR', 'ITR', 'STR', 'EMR'][i % 4], cat: '개발', ship: i < 7 ? '' : '26-10-' + String(10 + i) } : { no: i + 1, name: n, type: 'IMMERSION TRACK', ship: i < 7 ? '' : i < 12 ? '26-12-31' : '26-10-' + String(10 + i), src: i < 3 ? '편성대기' : 'SYSTEM' }));
     const excluded = ['MISC-FER0 #1'];
     const occupied = (slot, selfId) => db.find(p => p.state === 'active' && Number(p.slot) === Number(slot) && p.id !== selfId);
     const isPackD = (slot) => layout.some(l => l.type === 'pack' && l.slot === Number(slot));
