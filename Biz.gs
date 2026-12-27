@@ -17,7 +17,7 @@ const bizSlotName_ = (plant, s) => (Number(s) > BIZ_SLOTS[plant] ? '로봇 ' + (
 const BIZ_PHOTO_MAX = 3 * 1024 * 1024;
 const BIZ_SHEETS = {
   BizProjects: ['id', 'name', 'type', 'plant', 'slot', 'shipMode', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'],
-  BizIssues: ['id', 'src', 'srcNo', 'tab', 'date', 'project', 'type', 'content', 'cause', 'blame', 'owner', 'srcAction', 'due', 'doneAt', 'status', 'deleted', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'],
+  BizIssues: ['id', 'src', 'srcNo', 'tab', 'date', 'project', 'type', 'content', 'cause', 'blame', 'owner', 'srcAction', 'due', 'doneAt', 'status', 'deleted', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy', 'srcOwner'], // deleted: user / auto (자체처리·정상진행) / gone (left the sheet); srcOwner: 담당자 in the sheet at the last sync
   BizActions: ['id', 'issueId', 'at', 'by', 'text', 'status'],
   BizPhotos: ['id', 'issueId', 'actionId', 'fileId', 'name', 'size', 'thumb', 'at', 'by'],
   BizHistory: ['at', 'by', 'action', 'detail'],
@@ -45,9 +45,15 @@ function bizDb_() {
   if (def && BIZ_DB_.getSheets().length > 1) BIZ_DB_.deleteSheet(def);
   return BIZ_DB_;
 }
+let BIZ_HEAD_OK_ = false;
 function bizSheet_(name) {
   const ss = bizDb_();
   let sh = ss.getSheetByName(name);
+  if (sh && name === 'BizIssues' && !BIZ_HEAD_OK_) { // before v85: no srcOwner column
+    const h = BIZ_SHEETS.BizIssues; BIZ_HEAD_OK_ = true;
+    if (sh.getMaxColumns() < h.length) sh.insertColumnsAfter(sh.getMaxColumns(), h.length - sh.getMaxColumns());
+    if (String(sh.getRange(1, h.length).getValue()) !== 'srcOwner') sh.getRange(1, h.length).setValue('srcOwner').setFontWeight('bold');
+  }
   if (!sh) {
     sh = ss.insertSheet(name);
     const h = BIZ_SHEETS[name];
@@ -222,7 +228,7 @@ function bizGet_(p) {
 }
 function bizPost_(b, lock) {
   const k = PropertiesService.getScriptProperties().getProperty('WRITE_KEY');
-  const auth = o => { if (k && o.key !== k) throw new Error('비밀번호가 올바르지 않습니다.'); };
+  const auth = o => tryKey_('qa', o.key, k); // Code.gs
   if (b.action === 'batch') return { ok: true, results: runOps_(b.ops, lock, o => { auth(o); return bizAct_(o); }) }; // save queue (queue.js)
   auth(b);
   if (b.action === 'checkKey') return { ok: true };
@@ -285,7 +291,7 @@ function bizBoot_() {
   });
   const photos = {}; const psh = bizSheet_('BizPhotos'); // counts only (thumb column is large: not read here)
   if (psh.getLastRow() > 1) psh.getRange(2, 2, psh.getLastRow() - 1, 2).getValues().forEach(r => { const iid = String(r[0]), aid = String(r[1]); if (!iid) return; const key = aid || ('i:' + iid); photos[key] = (photos[key] || 0) + 1; photos['n:' + iid] = (photos['n:' + iid] || 0) + 1; });
-  const issues = bizRead_('BizIssues').filter(i => !i.deleted).map(i => { delete i._row; delete i.deleted; i.photos = photos['n:' + i.id] || 0; return i; });
+  const issues = bizRead_('BizIssues').filter(i => !i.deleted).map(i => { delete i._row; delete i.deleted; delete i.srcOwner; i.photos = photos['n:' + i.id] || 0; return i; });
   const live = {}; issues.forEach(i => { live[i.id] = 1; });
   const actions = bizRead_('BizActions').filter(a => live[a.issueId]).map(a => { delete a._row; a.photos = photos[a.id] || 0; return a; });
   const users = bizUsers_();
@@ -523,40 +529,53 @@ function bizReadSrc_(sh, year, src) {
   }
   return out;
 }
+// rows are paired by content (Code.gs matchRows_): NO. shifts whenever a row is added to or deleted from the sheet
 function bizSync_(b) {
   const placed = {};
   const only = b.only ? [].concat(b.only) : null;
   bizRead_('BizProjects').forEach(p => { if (BIZ_SLOTS[p.plant] && (!only || only.indexOf(p.name) >= 0)) placed[bizNorm_(p.name)] = p; });
   const data = b.src || bizReadAll_();
-  const cur = {}; bizRead_('BizIssues').forEach(i => { if (i.src !== 'manual') cur[i.src + '|' + i.srcNo] = i; });
-  const t = now_(); const add = [], acts = [], upd = []; let changed = 0, hidden = 0;
-  const F = ['date', 'project', 'type', 'content', 'cause', 'blame', 'owner', 'srcAction'];
+  const all = bizRead_('BizIssues').filter(i => i.src !== 'manual');
+  const touched = {}; bizRead_('BizActions').forEach(a => { if (a.by !== '자동 연동') touched[a.issueId] = 1; });
+  const t = now_(); const add = [], acts = [], upd = {}; let changed = 0, hidden = 0;
+  const F = ['date', 'project', 'type', 'content', 'cause', 'blame', 'srcAction'];
   BIZ_SRC.forEach(src => {
-    data[src.key].forEach(o => {
-      const p = placed[bizNorm_(o.project)];
-      const ex = cur[src.key + '|' + o.no];
+    const rows = data[src.key], db = all.filter(i => i.src === src.key).sort((x, y) => (x.deleted ? 1 : 0) - (y.deleted ? 1 : 0) || x._row - y._row);
+    const m = matchRows_(db, rows, d => d.srcNo, [
+      rowKey_(['date', 'project', 'type', 'content', 'cause', 'blame']), rowKey_(['date', 'project', 'content'], 'content'),
+    ], (d, o) => bizNorm_(d.project) === bizNorm_(o.project) && (d.content && bizNorm_(d.content) === bizNorm_(o.content) || d.date === o.date && bizNorm_(d.cause + d.blame) === bizNorm_(o.cause + o.blame)));
+    rows.forEach((o, k) => {
+      const p = placed[bizNorm_(o.project)], ex = m.hit[k];
       const skip = BIZ_SKIP_ACTIONS.indexOf(o.action.replace(/\s+/g, '')) >= 0;
       if (ex) {
-        if (ex.deleted === 'user') return;
-        if (skip) { if (!ex.deleted) { ex.deleted = 'auto'; ex.updatedAt = t; upd.push(ex); hidden++; } return; }
-        const nv = { date: o.date, project: o.project, type: o.type, content: o.content, cause: o.cause, blame: o.blame, owner: o.owner, srcAction: o.action };
-        const wasAuto = ex.deleted === 'auto';
-        if (!wasAuto && F.every(k => ex[k] === nv[k])) return;
-        F.forEach(k => { ex[k] = nv[k]; }); if (wasAuto) ex.deleted = ''; ex.updatedAt = t;
-        upd.push(ex); changed++;
+        let ch = false;
+        if (ex.srcNo !== o.no) { ex.srcNo = o.no; ch = true; }
+        if (ex.deleted === 'user') { if (ch) upd[ex._row] = ex; return; }
+        if (skip) { if (!ex.deleted) { ex.deleted = 'auto'; ex.updatedAt = t; ch = true; hidden++; } if (ch) upd[ex._row] = ex; return; }
+        const nv = { date: o.date, project: o.project, type: o.type, content: o.content, cause: o.cause, blame: o.blame, srcAction: o.action };
+        // 담당자: the sheet's name is taken only when it changed in the sheet; a name entered on the site is not put back every hour
+        let own = false;
+        if (o.owner !== ex.srcOwner) { own = ex.srcOwner !== '' || !ex.owner || !ex.updatedBy; if (own && ex.owner !== o.owner) ex.owner = o.owner; else own = false; ex.srcOwner = o.owner; ch = true; }
+        if (own || ex.deleted || F.some(k2 => ex[k2] !== nv[k2])) { F.forEach(k2 => { ex[k2] = nv[k2]; }); ex.deleted = ''; ex.updatedAt = t; changed++; ch = true; }
+        if (ch) upd[ex._row] = ex;
         return;
       }
       if (!p || skip) return;
       const id = bizId_('BI') + add.length;
-      add.push(BIZ_SHEETS.BizIssues.map(k => ({ id: id, src: src.key, srcNo: o.no, tab: p.plant, date: o.date, project: o.project, type: o.type, content: o.content, cause: o.cause, blame: o.blame, owner: o.owner,
-        srcAction: o.action, due: '', doneAt: '', status: '미조치', deleted: '', createdAt: t, createdBy: 'auto', updatedAt: '', updatedBy: '' })[k]));
+      add.push(BIZ_SHEETS.BizIssues.map(k2 => ({ id: id, src: src.key, srcNo: o.no, tab: p.plant, date: o.date, project: o.project, type: o.type, content: o.content, cause: o.cause, blame: o.blame, owner: o.owner,
+        srcAction: o.action, due: '', doneAt: '', status: '미조치', deleted: '', createdAt: t, createdBy: 'auto', updatedAt: '', updatedBy: '', srcOwner: o.owner })[k2]));
       acts.push([bizId_('BA') + acts.length, id, t, '자동 연동', src.label + ' 부적합 관리대장 NO.' + o.no + ' 등록' + (o.action ? ' (조치사항: ' + o.action + ')' : ''), '미조치']);
     });
+    // rows deleted from the sheet are hidden; an issue someone worked on (action, status, due date) always stays
+    const ys = {}; rows.forEach(o => { ys[noYear_(o.no)] = 1; });
+    const gone = m.left.filter(d => !d.deleted && ys[noYear_(d.srcNo)] && d.status === '미조치' && !d.due && !touched[d.id]);
+    if (!only && goneOk_(gone.length, db.filter(d => !d.deleted).length)) gone.forEach(d => { d.deleted = 'gone'; d.updatedAt = t; upd[d._row] = d; hidden++; });
   });
-  if (upd.length) {
-    const h = BIZ_SHEETS.BizIssues, rs = upd.map(x => x._row), r0 = Math.min.apply(null, rs), r1 = Math.max.apply(null, rs);
+  const rs = Object.keys(upd).map(Number);
+  if (rs.length) {
+    const h = BIZ_SHEETS.BizIssues, r0 = Math.min.apply(null, rs), r1 = Math.max.apply(null, rs);
     const rg = bizSheet_('BizIssues').getRange(r0, 1, r1 - r0 + 1, h.length), v = rg.getValues().map(r => r.map(x => (x instanceof Date ? fmtDate_(x) : String(x === null || x === undefined ? '' : x))));
-    upd.forEach(x => { v[x._row - r0] = bizStr_(h.map(k => x[k])); });
+    rs.forEach(r => { v[r - r0] = bizStr_(h.map(k => upd[r][k])); });
     rg.setNumberFormat('@').setValues(v);
   }
   bizAppend_('BizIssues', add); bizAppend_('BizActions', acts);
