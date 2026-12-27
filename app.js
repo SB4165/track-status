@@ -184,8 +184,8 @@
   function summarize(text) {
     const t = String(text || '').replace(/\r/g, '').trim();
     if (!t) return '';
-    const items = t.split(/\n+|\s*\/\s+|(?:^|\s)(?=\d{1,2}[.)]\s*\S)/)
-      .map(x => x.replace(/^\s*\d{1,2}[.)]\s*/, '').replace(/^(?:[-·•]|\*(?!\*))\s*/, '')
+    const items = t.split(/\n+|\s*\/\s+|(?:^|\s)(?=\d{1,2}[.)](?!\d)\s*\S)/) // '6.6mm', '12.22' are values, not item numbers
+      .map(x => x.replace(/^\s*\d{1,2}[.)](?!\d)\s*/, '').replace(/^(?:[-·•]|\*(?!\*))\s*/, '')
         .replace(/\s*[(（][^()（）]*[)）]/g, m => (/\d/.test(m) ? m : ''))
         .replace(/\s+/g, ' ').replace(/[\s,.;:]+$/, '').trim())
       .filter(Boolean);
@@ -289,7 +289,7 @@
       case 'saveSummary': return (d) => { const p = P(d); if (!p) return; if (b.track === 'mfg') { p.mfgSumProg = b.summaryProgress; p.mfgSumIssue = b.summaryIssue; } else { p.summaryProgress = b.summaryProgress; p.summaryIssue = b.summaryIssue; } };
       case 'saveNote': return (d, u) => { d.notes = d.notes || {}; d.notes[b.id] = { content: b.content, style: b.style || '', updatedAt: nowStr(), updatedBy: u }; };
       case 'setSlot': return (d) => applySlot(d, b.projectId, b.slot);
-      case 'setNcrDone': return (d) => (d.ncr || []).forEach(r => { if ((b.nos || []).includes(r.no)) r.done = b.done; });
+      case 'setNcrDone': return (d) => (d.ncr || []).forEach(r => { if (ncHit(b, r)) r.done = b.done; });
       default: return null;
     }
   }
@@ -713,7 +713,7 @@
       <div class="f"><span>내용</span><div id="noteText" class="note-ed" contenteditable="true" style="${noteStyle(n.style).css}" data-ph="예) 10/24 클린룸 점검 예정, 메인 전기 차단기 이전 작업 등">${noteBody(n.content)}</div></div>
       <div class="row-end"><button class="btn primary" id="noteSave">저장</button></div>`;
     openModal(true);
-    const ed = $('#noteText');
+    const ed = $('#noteText'); const ed0 = ed.innerHTML;
     $('.note-tools').addEventListener('mousedown', e => { if (e.target.closest('.tb')) e.preventDefault(); }); // keep the selection
     $('.note-tools').addEventListener('click', e => {
       const b = e.target.closest('.tb'); if (!b) return;
@@ -723,6 +723,7 @@
       $$('font[size="7"]', ed).forEach(f => { const sp = document.createElement('span'); sp.className = 'fs-' + b.dataset.size; sp.innerHTML = f.innerHTML; f.replaceWith(sp); });
     });
     $('#noteSave').addEventListener('click', () => {
+      if (ed.innerHTML === ed0) { closeModal(); toast('변경 사항이 없습니다'); return; }
       const html = cleanNoteHTML(ed.innerHTML);
       const plain = ed.innerText.replace(/\n{3,}/g, '\n\n').trim();
       const rich = /<(b|strong|span)\b/i.test(html);
@@ -938,8 +939,15 @@
     $('.sheet').classList.toggle('narrow', !!narrow);
     $('#mSave').hidden = true; // only the project detail shows the top save button
     $('#overlay').hidden = false; document.body.style.overflow = 'hidden';
+    WIN0 = winState();
   }
   function closeModal() { $('#overlay').hidden = true; document.body.style.overflow = ''; state.openProjectId = null; state.openStep = null; }
+
+  // typed but not saved: project window = changed fields, 기타사항 · 기타 글 = anything different from when the window opened
+  let WIN0 = '';
+  const winState = () => $$('#mBody .etc-form [name], #mBody #noteText').map(e => (e.isContentEditable ? e.innerHTML : e.value)).join('\u0001');
+  const unsaved = () => !$('#overlay').hidden && ($('#mBody .st[data-step]') ? !!FORM.raw && formDirty().length > 0 : winState() !== WIN0);
+  window.addEventListener('beforeunload', e => { if (unsaved()) { e.preventDefault(); e.returnValue = ''; } });
 
   // p: project for which options are built (null = new project)
   function slotOptions(cur, p, short, noPack) {
@@ -1559,7 +1567,7 @@
         const out = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
         const url = URL.createObjectURL(new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
         const a = document.createElement('a');
-        a.href = url; a.download = `TRACK_status_${today().replace(/-/g, '')}.xlsx`;
+        a.href = url; a.download = `${DEV ? 'DEV' : 'TRACK'}_status_${today().replace(/-/g, '')}.xlsx`;
         document.body.appendChild(a); a.click(); a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 5000);
         toast('다운로드를 시작했습니다');
@@ -1728,6 +1736,7 @@
     ['project', '발주 프로젝트명', 1], ['item', '품명 또는 위치', 1], ['partNo', '품번 (도번)', 0], ['qty', '수량', 0],
     ['vendor', '귀책업체', 1], ['defect', '불량 (소분류)', 1], ['finder', '발견자', 1], ['owner', '담당자', 1], ['content', '불량내용', 0], ['note', '비고 / 세부 조치내용', 0],
   ];
+  const ncHit = (b, r) => ((b.ids || []).length ? b.ids.includes(r.id) : (b.nos || []).includes(r.no)); // rows are addressed by id: NO. shifts when the sheet gets or loses a row
   const ncNorm = (v) => String(v || '').replace(/\s+/g, '').toUpperCase();
   function ncrRows() {
     const ship = {}; projects().forEach(p => { ship[ncNorm(p.projectName)] = p.state === 'shipped'; });
@@ -1758,12 +1767,13 @@
     $('#nGroup').classList.toggle('set', !!NC.group);
     const nf = Object.keys(NC.cf).filter(f => NC.cf[f]).length;
     $('#nReset').hidden = !(nf || NC.q || NC.group);
-    $('#nMeta').textContent = state.data.ncrSyncedAt ? '최근 동기화 ' + state.data.ncrSyncedAt : '아직 동기화하지 않았습니다';
+    const sa = state.data.ncrSyncedAt, late = !DEMO && sa && Date.now() + 9 * 3600e3 - Date.parse(sa.replace(' ', 'T') + ':00Z') > 3 * 3600e3; // hourly sync missed several times
+    $('#nMeta').textContent = sa ? '최근 동기화 ' + sa + (late ? ' · 자동 동기화가 3시간 넘게 멈췄습니다' : '') : '아직 동기화하지 않았습니다'; $('#nMeta').classList.toggle('late', !!late);
     const list = all.filter(r => ncPass(r)).sort((a, b) => ncNo(b.no) - ncNo(a.no));
     const th = NCOLS.map(([f, l, flt]) => `<th class="nh-${f} ${NC.cf[f] ? 'flt' : ''}">${flt ? `<button class="nc-th" data-ncf="${f}" title="${esc(l)} 필터">${esc(l)}<i>▾</i></button>` : esc(l)}</th>`).join('');
     const tr = (r) => `<tr class="nohover ${r.done ? 'done' : ''} ${r.shipped ? 'shipr' : ''}">
       <td class="nc-sh">${r.shipped ? '<span class="nc-ship">장비출하</span>' : ''}</td>
-      <td class="nc-done"><label class="nc-ck"><input type="checkbox" data-ncdone="${esc(r.no)}" ${r.done ? 'checked' : ''} aria-label="처리완료"></label></td>
+      <td class="nc-done"><label class="nc-ck"><input type="checkbox" data-ncdone="${esc(r.id || r.no)}" ${r.done ? 'checked' : ''} aria-label="처리완료"></label></td>
       <td class="nc-no">${esc(r.no)}</td><td>${r.action ? `<span class="nc-act a-${esc(r.action)}">${esc(r.action)}</span>` : ''}</td>
       <td>${esc(r.date)}</td><td>${esc(r.due)}</td><td class="nc-pj">${esc(r.project)}</td><td>${esc(r.item)}</td><td>${esc(r.partNo)}</td><td class="nc-q">${esc(r.qty)}</td>
       <td>${esc(r.vendor)}</td><td>${esc(r.defect)}</td><td>${esc(r.finder)}</td><td>${esc(r.owner)}</td>
@@ -1804,8 +1814,9 @@
   $('#nTable').addEventListener('click', e => { const b = e.target.closest('[data-ncf]'); if (!b) return; if (NC.pop && NC.pop.dataset.f === b.dataset.ncf) { closeNcPop(); return; } openNcPop(b.dataset.ncf, b); NC.pop.dataset.f = b.dataset.ncf; });
   $('#nTable').addEventListener('change', e => {
     const c = e.target.closest('[data-ncdone]'); if (!c) return;
-    const no = c.dataset.ncdone, on = c.checked;
-    const ok = mutate({ action: 'setNcrDone', nos: [no], done: on }, on ? `NO ${no} 처리완료` : `NO ${no} 처리완료 해제`, d => { const r = (d.ncr || []).find(x => x.no === no); if (r) { r.done = on; r.updatedAt = nowStr(); } });
+    const row = ((state.data && state.data.ncr) || []).find(x => (x.id || x.no) === c.dataset.ncdone), on = c.checked; if (!row) return;
+    const no = row.no, b = Object.assign({ action: 'setNcrDone', done: on }, row.id ? { ids: [row.id] } : { nos: [no] });
+    const ok = mutate(b, on ? `NO ${no} 처리완료` : `NO ${no} 처리완료 해제`, d => { const r = (d.ncr || []).find(x => ncHit(b, x)); if (r) { r.done = on; r.updatedAt = nowStr(); } });
     if (!ok) c.checked = !on;
   });
   $('#nFilter').addEventListener('click', e => { const b = e.target.closest('[data-nf]'); if (!b) return; NC.st = b.dataset.nf; LS.set('track.ncrSt', NC.st); renderNcr(); });
@@ -1822,7 +1833,7 @@
         const j = await apiPost({ action: 'syncNcr', user });
         setServer(j);
         const r = j.ncrResult || {};
-        toast(`부적합 동기화 완료 · 신규 ${r.added || 0}건${r.filled ? ` · 변경 반영 ${r.filled}건` : ''}`);
+        toast(`부적합 동기화 완료 · 신규 ${r.added || 0}건${r.filled ? ` · 내용 변경 ${r.filled}건` : ''}${r.done ? ` · 완료 반영 ${r.done}건` : ''}${r.hidden ? ` · 시트에 없어 숨김 ${r.hidden}건` : ''}`);
       } catch (e) { toast('동기화 실패: ' + e.message, true); }
       NC.busy = false; btn.disabled = false; btn.lastChild.textContent = '동기화';
     })();
@@ -2009,7 +2020,7 @@
     });
   }
 
-  $('#mClose').addEventListener('click', closeModal);
+  $('#mClose').addEventListener('click', () => { if (unsaved() && !confirm('저장하지 않은 내용이 있습니다.\n저장하지 않고 닫을까요?')) return; closeModal(); });
   // modals close only with the X button (no backdrop click / Escape)
   $('#mSave').addEventListener('click', saveAll);
   // 진행/이슈 요약 저장 (mfg = 제조 요약, 제조 비밀번호)
@@ -2039,7 +2050,7 @@
     toast(`저장되었습니다 (${jobs.length}건)`);
   }
   function saveStep(pid, no, x, mfg, msg) {
-    const f = x.f; const auto = !String(f.owner || '').trim(); if (auto) f.owner = getUser(); // 담당자 비어 있으면 작성자
+    const f = x.f; const blank = !String(f.owner || '').trim(), auto = blank && !String((x.prev || {}).owner || '').trim(); if (blank) f.owner = getUser(); // 담당자 비어 있으면 작성자 (지운 경우에도 화면과 서버가 같도록 저장)
     if (!f.status) f.status = '대기';
     formSaved(ofStep(no));
     return mutate(Object.assign({ action: 'saveStep', projectId: pid, stepNo: no, prev: x.prev }, auto ? { autoOwner: 1 } : {}, mfg ? { track: 'mfg' } : {}, f), msg, (d, user) => {
@@ -2249,7 +2260,12 @@
       return;
     }
     $('#mSlot').textContent = '불러오는 중…'; $('#mBody').innerHTML = '<div class="hint">확인 중…</div>'; openModal(true);
-    adminPost({ action: 'adminCheck' }).then(j => renderAdmin(j.status)).catch(e => { toast(e.message, true); openAdmin(); });
+    adminPost({ action: 'adminCheck' }).then(j => renderAdmin(j.status)).catch(e => {
+      toast(e.message, true);
+      if (!SS.get(ADM_KEY)) { openAdmin(); return; } // wrong password: ask again
+      $('#mSlot').textContent = '관리자 메뉴'; $('#mBody').innerHTML = `<div class="hint">불러오지 못했습니다: ${esc(e.message)}</div><div class="row-end"><button class="btn primary" id="admRetry">다시 시도</button></div>`; // no automatic retry (it never ended while offline)
+      $('#admRetry').addEventListener('click', openAdmin);
+    });
   }
   // ----- 공정 편집 (관리자) -----
   const SE = { track: 'qa', st: null, rows: [], removed: [] };
@@ -2505,7 +2521,7 @@
         if (b.action === 'deleteRef') { const k = refs.findIndex(x => x.id === b.id); if (k >= 0) refs.splice(k, 1); return bd(); }
         if (b.action === 'addUser') { if (!users.includes(b.name)) users.push(b.name); return wait(snap()); }
         if (b.action === 'removeUser') { const k = users.indexOf(b.name); if (k >= 0) users.splice(k, 1); return wait(snap()); }
-        if (b.action === 'setNcrDone') { ncr.forEach(x => { if ((b.nos || []).includes(x.no)) { x.done = b.done !== false; x.updatedAt = now(); x.updatedBy = b.user; } }); return wait(snap()); }
+        if (b.action === 'setNcrDone') { ncr.forEach(x => { if (ncHit(b, x)) { x.done = b.done !== false; x.updatedAt = now(); x.updatedBy = b.user; } }); return wait(snap()); }
         if (b.action === 'unsync') { db.forEach(x => { if ((b.projectIds || []).includes(x.id) && x.state === 'active') { log(b, 'unsync', x); x.state = 'removed'; x.slot = null; } }); return wait(snap()); }
         if (b.action === 'exclude') { (b.names || []).forEach(n => { const i = excluded.indexOf(n); if (b.on && i < 0) excluded.push(n); if (!b.on && i >= 0) excluded.splice(i, 1); log(b, b.on ? 'exclude' : 'include', { id: '', projectName: n, slot: '' }); }); return wait(snap()); }
         const p = db.find(x => x.id === b.projectId);
@@ -2614,7 +2630,7 @@
     const hit = (o) => !q || Object.values(o).some(x => String(x || '').toLowerCase().includes(q));
     const byDate = (a, b) => String(b.date || '').localeCompare(String(a.date || '')) || String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
     const rows = kind === 'refs' ? ETC.data.refs.filter(hit).sort(byDate) : ETC.data.board.filter(r => r.kind === kind).filter(hit).sort(byDate);
-    const head = `<div class="toolbar etc-tb"><div class="tb-left"><div class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><input type="search" id="etcQ" placeholder="${def.label} 검색" value="${esc(ETC.q)}"></div><span class="hint">${rows.length}건 · 보기는 누구나, 작성·수정·삭제는 품질 비밀번호</span></div>
+    const head = `<div class="toolbar etc-tb"><div class="tb-left"><div class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><input type="search" id="etcQ" placeholder="${def.label} 검색" value="${esc(ETC.q)}"></div><span class="hint"><b id="etcN" style="font-weight:inherit">${rows.length}</b>건 · 보기는 누구나, 작성·수정·삭제는 품질 비밀번호</span></div>
       <div class="tb-right"><button class="btn ghost" id="etcReload">새로고침</button><button class="btn primary" id="etcNew">+ ${kind === 'refs' ? '자료 등록' : def.label + ' 작성'}</button></div></div>`;
     let body;
     if (!rows.length) body = `<div class="empty-msg">${q ? '검색 결과가 없습니다.' : `등록된 ${def.label}이(가) 없습니다.`}</div>`;
@@ -2628,9 +2644,9 @@
       body = `<div class="etc-wrap"><table class="etc-t"><thead><tr>${def.cols.map(([, l, t]) => `<th class="w-${t}">${l}</th>`).join('')}<th class="w-act"></th></tr></thead><tbody>${rows.map(r => `<tr data-bid="${esc(r.id)}">${def.cols.map(([k, , t]) => `<td class="w-${t} ${t === 'c' ? 'etc-c' : ''}">${t === 's' ? `<span class="mst mst-${esc(r[k] || '검토')}">${esc(r[k] || '검토')}</span>` : esc(r[k])}</td>`).join('')}
         <td class="w-act"><button class="ib" data-bedit="${esc(r.id)}" title="수정" aria-label="수정"><svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg></button><button class="ib del" data-bdel="${esc(r.id)}" title="삭제" aria-label="삭제"><svg viewBox="0 0 24 24"><path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/></svg></button></td></tr>`).join('')}</tbody></table></div>`;
     }
-    const focused = document.activeElement && document.activeElement.id === 'etcQ';
-    v.innerHTML = head + body;
-    if (focused) { const i = $('#etcQ'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
+    // while the search box is in use only the list is redrawn: replacing the box breaks a Hangul syllable being typed
+    if (document.activeElement && document.activeElement.id === 'etcQ' && $('#etcBody')) { $('#etcBody').innerHTML = body; $('#etcN').textContent = rows.length; return; }
+    v.innerHTML = head + `<div id="etcBody">${body}</div>`;
   }
   function openEtcForm(kind, row) {
     ETC.prev = row ? Object.assign({}, row) : null;
