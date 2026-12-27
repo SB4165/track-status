@@ -35,12 +35,13 @@
     const rowsOut = (rs) => rs.map(r => { const h = rowHtml(r); ri++; return h; }).join('');
     if (groups) groups.forEach(x => { body += `<tr class="grp"><td colspan="${cols.length}"><b>${esc(x.gi.label)}</b>${x.gi.sub ? ` <span>${esc(x.gi.sub)}</span>` : ''} <em>${x.rs.length}건</em></td></tr>` + rowsOut(x.rs); });
     else body = rowsOut(list);
+    const w0 = $('.dt-wrap', el), pos = w0 ? [w0.scrollTop, w0.scrollLeft] : null; // a redraw keeps the place
     el.innerHTML = `<div class="dt-bar"><span class="dt-n">${list.length}건${nf ? ` · 필터 ${nf}` : ''}</span>${nf ? '<button class="btn sm" data-g="reset">필터 초기화</button>' : ''}
       <button class="btn sm dt-mob" data-g="mfilter">필터 · 정렬</button><button class="btn sm dt-pc" data-g="wreset">열 너비 초기화</button><button class="btn sm dt-pc" data-g="copy">선택 복사</button><button class="btn sm" data-g="xlsx">엑셀 다운로드</button></div>
       <div class="dt-wrap"><table class="bzt"><colgroup>${cols.map(c => `<col style="width:${wOf(c)}px">`).join('')}</colgroup>
       <thead><tr>${cols.map((c, ci) => `<th scope="col" data-c="${ci}" class="${g.f[c.k] ? 'flt' : ''}"><span class="th">${esc(c.label)}${g.sort && g.sort.k === c.k ? (g.sort.dir > 0 ? ' ▲' : ' ▼') : ''}</span>${c.act ? '' : `<button class="fb" data-fc="${ci}" aria-label="${esc(c.label)} 필터">▾</button>`}<span class="rz" data-rz="${ci}" title="드래그: 너비 조절 · 더블클릭: 자동 맞춤"></span></th>`).join('')}</tr></thead>
       <tbody>${body || `<tr><td colspan="${cols.length}" class="dt-none">${esc(o.empty || '표시할 내용이 없습니다')}</td></tr>`}</tbody></table></div>`;
-    const tbl = $('table', el);
+    const tbl = $('table', el); if (pos) Object.assign($('.dt-wrap', el), { scrollTop: pos[0], scrollLeft: pos[1] });
     tbl.style.width = cols.reduce((s, c) => s + wOf(c), 0) + 'px';
     const saveW = () => LS.set('track.w.' + o.key, JSON.stringify(g.w));
     // resize + auto-fit

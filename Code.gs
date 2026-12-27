@@ -166,7 +166,7 @@ const SHEETS = {
   MfgSteps: ['projectId', 'stepNo', 'stepName', 'status', 'startDate', 'endDate', 'owner', 'progress', 'issue', 'fileRequired', 'fileCount', 'fileCheckedAt', 'updatedAt', 'updatedBy'],
   History:  ['at', 'by', 'action', 'projectId', 'projectName', 'slot', 'stepNo', 'stepName', 'status', 'startDate', 'endDate', 'owner', 'progress', 'issue', 'detail'],
   SyncState: ['name', 'state', 'at', 'by'],
-  Ncr:      ['no', 'done', 'action', 'date', 'due', 'project', 'item', 'partNo', 'qty', 'vendor', 'defect', 'finder', 'owner', 'content', 'note', 'syncedAt', 'updatedAt', 'updatedBy'],
+  Ncr:      ['no', 'done', 'action', 'date', 'due', 'project', 'item', 'partNo', 'qty', 'vendor', 'defect', 'finder', 'owner', 'content', 'note', 'syncedAt', 'updatedAt', 'updatedBy', 'id', 'gone'], // id: fixed row id; gone: time the row left the sheet (hidden)
 };
 
 const ACTION_LABEL = {
@@ -181,6 +181,7 @@ function setup() {
   Object.keys(SHEETS).forEach(name => {
     let sh = ss.getSheetByName(name);
     const head = SHEETS[name];
+    if (name === 'Ncr' && sh && sh.getLastRow() > 0) ncrSheet_(); // adds the id / gone headers
     if (name === 'Notes' && sh && sh.getLastRow() > 0 && String(sh.getRange(1, 5).getValue()) === '') sh.getRange(1, 5).setValue('style');
     if (name === 'Measures' && sh && sh.getLastRow() > 0 && String(sh.getRange(1, 7).getValue()) === '') sh.getRange(1, 7).setValue('detail');
     if (sh && sh.getLastRow() > 0) {
@@ -396,8 +397,20 @@ function checkKey_(b) {
   if (mfg && ['saveStep', 'skipTo', 'saveSummary', 'saveMeasure', 'saveFatGraph'].indexOf(b.action) >= 0 && b.track !== 'mfg') throw new Error('품질 공정은 품질 비밀번호로 저장해야 합니다.');
   const mfgNote = b.action === 'saveNote' && /^mfg:/.test(String(b.id || ''));
   if (b.action === 'saveNote' && mfgNote !== mfg) throw new Error(mfgNote ? '제조 기타사항은 제조 대시보드 비밀번호로 저장해야 합니다.' : '품질 기타사항은 품질 비밀번호로 저장해야 합니다.');
-  const k = mfg ? (props.getProperty('WRITE_KEY_MFG') || props.getProperty('WRITE_KEY')) : props.getProperty('WRITE_KEY');
-  if (k && b.key !== k) throw new Error('비밀번호가 올바르지 않습니다.');
+  const mk = mfg && props.getProperty('WRITE_KEY_MFG');
+  tryKey_(mk ? 'mfg' : 'qa', b.key, mk || props.getProperty('WRITE_KEY'));
+}
+// 30 different wrong passwords within 10 minutes lock that password for 10 minutes (the same wrong value in one request counts once)
+const KEY_MAX_FAILS = 30;
+const KEY_N_ = {}, KEY_BAD_ = {};
+function tryKey_(kind, given, real) {
+  if (!real) return;
+  const cache = CacheService.getScriptCache(), ck = 'KEYFAIL_' + kind;
+  if (KEY_N_[kind] === undefined) KEY_N_[kind] = Number(cache.get(ck) || 0);
+  if (KEY_N_[kind] >= KEY_MAX_FAILS) throw busyError_('잘못된 입력이 많아 저장이 10분간 잠겼습니다. 잠시 후 다시 시도하세요.');
+  if (given === real) return;
+  if (!KEY_BAD_[kind + given]) { KEY_BAD_[kind + given] = 1; KEY_N_[kind]++; cache.put(ck, String(KEY_N_[kind]), 600); }
+  throw new Error('비밀번호가 올바르지 않습니다.');
 }
 
 // ===== 관리자 메뉴 (ADMIN_KEY) =====
@@ -622,8 +635,8 @@ function bootstrap_() {
   const keyRequiredMfg = !!(PropertiesService.getScriptProperties().getProperty('WRITE_KEY_MFG') || PropertiesService.getScriptProperties().getProperty('WRITE_KEY'));
   const adminSet = !!PropertiesService.getScriptProperties().getProperty('ADMIN_KEY');
   const syncExcluded = getDb_().getSheetByName('SyncState') ? readTable_('SyncState').filter(r => r.state === 'excluded').map(r => String(r.name)) : [];
-  const ncr = getDb_().getSheetByName('Ncr') ? readTable_('Ncr').filter(r => String(r.no) !== '').map(r => {
-    const o = { no: String(r.no), done: r.done === true || String(r.done).toUpperCase() === 'TRUE' };
+  const ncr = getDb_().getSheetByName('Ncr') ? readTable_('Ncr').filter(r => String(r.no) !== '' && !r.gone).map(r => {
+    const o = { id: String(r.id || ''), no: String(r.no), done: r.done === true || String(r.done).toUpperCase() === 'TRUE' };
     NCR_FIELDS.concat(['syncedAt', 'updatedAt', 'updatedBy']).forEach(f => { o[f] = String(r[f] === undefined ? '' : r[f]); });
     return o;
   }) : [];
@@ -723,8 +736,9 @@ function createProject_(b) {
   const ss = getDb_();
   const ps = ss.getSheetByName('Projects');
   const allP = readTable_('Projects');
-  if (b.cid && allP.some(p => String(p.id) === String(b.cid))) return bootstrap_(); // already saved (sent twice)
-  const active = allP.filter(p => p.state === 'active');
+  const again = !!b.cid && allP.some(p => String(p.id) === String(b.cid)); // sent twice: only what is missing is written
+  if (again && readTable_('Steps').some(s => String(s.projectId) === String(b.cid))) return bootstrap_();
+  const active = allP.filter(p => p.state === 'active' && String(p.id) !== String(b.cid || ''));
   if (active.some(p => p.projectName === name)) throw new Error('이미 등록된 진행중 프로젝트입니다.');
   const start = Math.min(Math.max(Number(b.startStep) || 1, 1), STEPS.length);
   const ship = start >= STEPS.length; // 출하완료 = shipped right away (not placed)
@@ -740,7 +754,7 @@ function createProject_(b) {
   }
   const id = cid_(b.cid, 'P') || 'P' + Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyMMddHHmmss') + Math.floor(Math.random() * 90 + 10);
   const t = now_();
-  appendText_(ps, [id, slot, name, ship ? 'shipped' : 'active', '', '', t, b.user || '', t, b.user || '']);
+  if (!again) appendText_(ps, [id, slot, name, ship ? 'shipped' : 'active', '', '', t, b.user || '', t, b.user || '']);
   const rows = STEPS.map(s => [id, s.no, s.name, startDone_(s.no, start) ? '완료' : '대기', '', '', '', '', '', s.file, '', '', '', '']);
   const st = ss.getSheetByName('Steps');
   st.getRange(st.getLastRow() + 1, 1, rows.length, rows[0].length).setValues(rows);
@@ -983,7 +997,7 @@ function saveNote_(b) {
   const sh = getDb_().getSheetByName('Notes');
   if (String(sh.getRange(1, 5).getValue()) !== 'style') sh.getRange(1, 5).setValue('style'); // text size/weight column
   const row = findRow_(sh, r => r[0] === id);
-  if (row > 0 && b.prev) { const c = sh.getRange(row, 1, 1, 4).getValues()[0]; merge3_(b, b.prev, { content: c[1] }, { content: '내용' }, who3_({ updatedAt: c[2], updatedBy: c[3] })); }
+  if (row > 0 && b.prev) { const c = sh.getRange(row, 1, 1, 4).getValues()[0]; if (merge3_(b, b.prev, { content: c[1] }, { content: '내용' }, who3_({ updatedAt: c[2], updatedBy: c[3] })).content === undefined) return bootstrap_(); } // nothing changed: a newer text by someone else stays
   const vals = [[id, String(b.content || ''), now_(), b.user || '', String(b.style || '')]];
   if (row < 0) appendText_(sh, vals[0]); else sh.getRange(row, 1, 1, 5).setNumberFormat('@').setValues(vals);
   history_(b.user, 'note', null, null, id + ': ' + String(b.content || '').replace(/^<!--rt-->/, '').replace(/<br\s*\/?>|<\/div>/gi, '\n').replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
@@ -1067,6 +1081,7 @@ function restore_(b) {
   if (readTable_('Projects').some(p => p.state === 'active' && p.projectName === proj.projectName && p.id !== proj.id)) {
     throw new Error('같은 이름의 진행중 프로젝트가 있습니다.');
   }
+  ps.getRange(row, 2).setValue(''); // always comes back 미배치: its old slot may be taken
   ps.getRange(row, SHEETS.Projects.indexOf('state') + 1).setValue('active');
   touchProject_(row, b.user);
   history_(b.user, 'restore', proj, null, '진행중으로 복원 (미배치)');
@@ -1177,6 +1192,9 @@ function ncrSheet_() {
     sh = ss.insertSheet('Ncr');
     sh.getRange(1, 1, 1, SHEETS.Ncr.length).setValues([SHEETS.Ncr]).setFontWeight('bold');
     sh.setFrozenRows(1);
+  } else if (sh.getMaxColumns() < SHEETS.Ncr.length || String(sh.getRange(1, SHEETS.Ncr.length).getValue()) !== 'gone') { // before v85: no id / gone columns
+    if (sh.getMaxColumns() < SHEETS.Ncr.length) sh.insertColumnsAfter(sh.getMaxColumns(), SHEETS.Ncr.length - sh.getMaxColumns());
+    sh.getRange(1, 1, 1, SHEETS.Ncr.length).setValues([SHEETS.Ncr]).setFontWeight('bold');
   }
   return sh;
 }
@@ -1201,66 +1219,105 @@ function readNcrSource_() {
   if (col.project === undefined) throw new Error('발주 프로젝트 명 열을 찾을 수 없습니다.');
   // NO. restarts at 1 every year: the year is taken from the title above the header ("2026년 부적합 처리 현황"); from 2027 on the key is 'YYYY-NO'
   const ym = vals.slice(0, hr).map(r => r.join(' ')).join(' ').match(/(20\d{2})\s*년/), yr = ym ? Number(ym[1]) : 0;
-  return vals.slice(hr + 1).map(r => {
+  const out = vals.slice(hr + 1).map(r => {
     const o = {};
     Object.keys(col).forEach(f => { o[f] = String(r[col[f]] === undefined ? '' : r[col[f]]).trim(); });
     if (o.no) o.no = yearNo_(yr, o.no);
     return o;
   }).filter(o => o.no && o.project);
+  out.year = yr > 2026 ? yr : 2026;
+  return out;
 }
-// one-way sync: new NO -> append; existing NO -> refresh every field from the sheet except 처리완료 (web value kept)
+// ---------- pairing saved rows with sheet rows ----------
+// The sheet's NO. is a row-number formula: adding or deleting a row shifts every later number. Rows are therefore paired by content
+// (keys, strictest first; the same number wins between equal rows), and by number only when `same` says it is the same row with corrected text.
+function matchRows_(db, src, noOf, keys, same) {
+  const hit = src.map(() => null), used = {};
+  const take = (j, i) => { hit[j] = db[i]; used[i] = true; };
+  keys.forEach(key => {
+    const by = {};
+    db.forEach((d, i) => { const k = used[i] ? '' : key(d); if (k) (by[k] = by[k] || []).push(i); });
+    const sk = src.map((s, j) => (hit[j] ? '' : key(s)));
+    src.forEach((s, j) => { const l = sk[j] && by[sk[j]]; if (!l) return; const i = l.filter(x => !used[x] && noOf(db[x]) === s.no)[0]; if (i !== undefined) take(j, i); });
+    src.forEach((s, j) => { const l = !hit[j] && sk[j] && by[sk[j]]; if (!l) return; const i = l.filter(x => !used[x])[0]; if (i !== undefined) take(j, i); });
+  });
+  const no = {};
+  db.forEach((d, i) => { if (!used[i]) (no[noOf(d)] = no[noOf(d)] || []).push(i); });
+  src.forEach((s, j) => { if (hit[j] || !no[s.no]) return; const i = no[s.no].filter(x => !used[x] && same(db[x], s))[0]; if (i !== undefined) take(j, i); });
+  return { hit: hit, left: db.filter((_, i) => !used[i]) };
+}
+const rowKey_ = (fs, need) => (o => (need && !ncrNorm_(o[need]) ? '' : fs.map(f => ncrNorm_(o[f])).join('|')));
+const noYear_ = (no) => { const m = String(no).match(/^(20\d{2})-/); return m ? Number(m[1]) : 2026; };
+// rows that left the sheet are hidden, never deleted; a sudden large drop (sheet being edited, new year's list) hides nothing
+const goneOk_ = (gone, live) => gone <= 30 || gone <= live * 0.25;
+
+const isTrue_ = (v) => v === true || String(v).toUpperCase() === 'TRUE';
+const NCR_BY_SHEET = '시트'; // updatedBy when 처리완료 came from the sheet
+// one-way sync: new row -> append; known row -> every field follows the sheet.
+// 처리완료: done in the sheet = done on the site. Not done in the sheet: a check made on the site stays, one that came from the sheet is taken back.
 function syncNcr_(b) {
   const src = b._src || readNcrSource_();
   const names = {};
   readTable_('Projects').filter(p => p.state === 'active' || p.state === 'shipped').forEach(p => { names[ncrNorm_(p.projectName)] = true; });
   const rows = src.filter(o => names[ncrNorm_(o.project)]);
-  const sh = ncrSheet_();
-  const cur = {};
-  readTable_('Ncr').forEach(r => { cur[String(r.no)] = r; });
-  const t = now_();
-  const user = b.user || '';
-  const add = [];
-  let filled = 0;
-  const upd = [];
-  rows.forEach(o => {
-    const ex = cur[o.no];
-    if (!ex) {
-      add.push(SHEETS.Ncr.map(h => h === 'done' ? (String(o.done).toUpperCase() === 'TRUE' ? 'TRUE' : 'FALSE') : h === 'syncedAt' ? t : (h === 'updatedAt' || h === 'updatedBy') ? '' : (o[h] || '')));
-      cur[o.no] = true;
-      return;
-    }
-    if (ex === true) return;
-    if (!NCR_FIELDS.some(f => String(ex[f] === undefined ? '' : ex[f]) !== (o[f] || ''))) return;
-    upd.push([ex._row, NCR_FIELDS.map(f => o[f] || '')]);
-    filled++;
+  const sh = ncrSheet_(), H = SHEETS.Ncr, t = now_(), user = b.user || '';
+  const db = readTable_('Ncr').filter(r => String(r.no) !== '').map(r => { const o = { _row: r._row }; H.forEach(k => { o[k] = String(r[k] === undefined || r[k] === null ? '' : r[k]); }); o.done = isTrue_(r.done); return o; });
+  db.sort((x, y) => (x.gone ? 1 : 0) - (y.gone ? 1 : 0) || x._row - y._row);
+  const live = db.filter(r => !r.gone).length;
+  const m = matchRows_(db, rows, d => d.no, [
+    rowKey_(['date', 'project', 'item', 'partNo', 'qty', 'vendor', 'defect', 'finder', 'content']),
+    rowKey_(['date', 'project', 'item', 'partNo', 'defect', 'content'], 'content'),
+    rowKey_(['date', 'project', 'content'], 'content'),
+  ], (d, s) => ncrNorm_(d.project) === ncrNorm_(s.project) && (d.content && ncrNorm_(d.content) === ncrNorm_(s.content) || d.date === s.date && ncrNorm_(d.item + d.partNo) === ncrNorm_(s.item + s.partNo)));
+  const n = { added: 0, filled: 0, done: 0, moved: 0, hidden: 0 }, add = [], dirty = {};
+  const base = 'N' + Date.now().toString(36); let seq = 0;
+  const newId = () => base + (seq++).toString(36);
+  rows.forEach((s, i) => {
+    const d = m.hit[i], sd = isTrue_(s.done);
+    if (!d) { n.added++; const o = Object.assign({}, s, { done: sd ? 'TRUE' : 'FALSE', syncedAt: t, updatedAt: '', updatedBy: '', id: newId(), gone: '' }); add.push(H.map(k => o[k] || '')); return; }
+    let ch = false;
+    if (NCR_FIELDS.some(f => d[f] !== (s[f] || ''))) { NCR_FIELDS.forEach(f => { d[f] = s[f] || ''; }); n.filled++; ch = true; }
+    if (d.no !== s.no) { d.no = s.no; n.moved++; ch = true; }
+    if (d.gone) { d.gone = ''; ch = true; }
+    const nd = sd || (d.done && !(d.updatedBy === '' || d.updatedBy === NCR_BY_SHEET));
+    if (nd !== d.done) { d.done = nd; d.updatedAt = t; d.updatedBy = NCR_BY_SHEET; n.done++; ch = true; }
+    if (!d.id) { d.id = newId(); ch = true; }
+    if (ch) { d.syncedAt = t; dirty[d._row] = d; }
   });
-  if (upd.length) { // NCR_FIELDS + syncedAt are contiguous columns (action..note, syncedAt): one read + one write for all changed rows
-    const c0 = SHEETS.Ncr.indexOf(NCR_FIELDS[0]) + 1, w = NCR_FIELDS.length + 1;
-    const r0 = Math.min.apply(null, upd.map(u => u[0])), r1 = Math.max.apply(null, upd.map(u => u[0]));
-    const rg = sh.getRange(r0, c0, r1 - r0 + 1, w), v = rg.getValues().map(r => r.map(x => (x instanceof Date ? fmtDate_(x) : String(x === null || x === undefined ? '' : x))));
-    upd.forEach(u => { v[u[0] - r0] = u[1].concat([t]); });
+  const gone = m.left.filter(d => !d.gone && noYear_(d.no) === (src.year || 2026));
+  if (goneOk_(gone.length, live)) gone.forEach(d => { d.gone = t; n.hidden++; dirty[d._row] = d; });
+  else console.warn('ncr sync ' + WS + ': ' + gone.length + '/' + live + ' rows missing in the sheet - not hidden');
+  db.forEach(d => { if (!d.id) { d.id = newId(); dirty[d._row] = d; } });
+  const rs = Object.keys(dirty).map(Number);
+  if (rs.length) { // one read + one write for all changed rows
+    const r0 = Math.min.apply(null, rs), r1 = Math.max.apply(null, rs);
+    const rg = sh.getRange(r0, 1, r1 - r0 + 1, H.length), v = rg.getValues().map(r => r.map(x => (x instanceof Date ? fmtDate_(x) : x === true ? 'TRUE' : x === false ? 'FALSE' : String(x === null || x === undefined ? '' : x))));
+    rs.forEach(r => { const d = dirty[r]; v[r - r0] = H.map(k => (k === 'done' ? (d.done ? 'TRUE' : 'FALSE') : d[k])); });
     rg.setNumberFormat('@').setValues(v);
   }
   appendRowsText_(sh, add);
   PropertiesService.getScriptProperties().setProperty(wsKey_('NCR_SYNCED_AT'), t);
   // hourly auto sync logs only when something changed
-  if (!b.auto || add.length || filled) appendRowsText_(getDb_().getSheetByName('History'), [histArr_(user, 'ncrSync', { id: '', projectName: '', slot: '' }, null, (b.auto ? '자동 · ' : '') + '신규 ' + add.length + '건 / 변경 반영 ' + filled + '건')]);
-  if (b.auto) return { added: add.length, filled: filled };
-  return Object.assign(bootstrap_(), { ncrResult: { added: add.length, filled: filled, matched: rows.length } });
+  const any = n.added || n.filled || n.done || n.moved || n.hidden;
+  if (!b.auto || any) appendRowsText_(getDb_().getSheetByName('History'), [histArr_(user, 'ncrSync', { id: '', projectName: '', slot: '' }, null, (b.auto ? '자동 · ' : '') + '신규 ' + n.added + '건 / 내용 변경 ' + n.filled + '건 / 완료 반영 ' + n.done + '건 / 번호 변경 ' + n.moved + '건 / 시트에 없어 숨김 ' + n.hidden + '건')]);
+  if (b.auto) return n;
+  return Object.assign(bootstrap_(), { ncrResult: Object.assign({ matched: rows.length }, n) });
 }
+// ids = row ids (NO. can shift in the sheet); nos: pages opened before v85
 function setNcrDone_(b) {
-  const nos = Array.isArray(b.nos) ? b.nos.map(String) : [];
-  if (!nos.length) throw new Error('대상이 없습니다.');
+  const ids = Array.isArray(b.ids) ? b.ids.map(String) : [], nos = !ids.length && Array.isArray(b.nos) ? b.nos.map(String) : [];
+  if (!ids.length && !nos.length) throw new Error('대상이 없습니다.');
   const on = b.done !== false;
   const sh = ncrSheet_();
   const t = now_();
   const hRows = [];
   readTable_('Ncr').forEach(r => {
-    if (nos.indexOf(String(r.no)) === -1) return;
-    sh.getRange(r._row, 2).setValue(on ? 'TRUE' : 'FALSE');
-    sh.getRange(r._row, SHEETS.Ncr.indexOf('updatedAt') + 1, 1, 2).setNumberFormat('@').setValues([[t, b.user || '']]);
+    if (r.gone || (ids.length ? ids.indexOf(String(r.id)) === -1 : nos.indexOf(String(r.no)) === -1)) return;
+    sh.getRange(r._row, 2).setNumberFormat('@').setValue(on ? 'TRUE' : 'FALSE');
+    sh.getRange(r._row, SHEETS.Ncr.indexOf('updatedAt') + 1, 1, 2).setNumberFormat('@').setValues([[t, b.user || '사이트']]);
     hRows.push(histArr_(b.user, on ? 'ncrDone' : 'ncrUndone', { id: '', projectName: r.project, slot: '' }, null, 'NO ' + r.no + ' · ' + (r.item || '') + ' · ' + (r.content || '')));
   });
+  if (!hRows.length) throw new Error('부적합 건을 찾을 수 없습니다. 새로고침한 뒤 다시 시도하세요.');
   appendRowsText_(getDb_().getSheetByName('History'), hRows);
   return bootstrap_();
 }

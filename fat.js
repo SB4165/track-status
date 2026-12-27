@@ -137,7 +137,7 @@
           <div class="fat-pick" id="fatPick" hidden></div>
           <div class="fat-lg"><span><i class="d b"></i>Measured</span><span><i class="l"></i>Reference circle</span><span><i class="d r"></i>Outside circle</span><span><i class="d s"></i>선택(체크)</span><label class="fat-chk fat-cc" title="그래프에서 점을 누르면 측정값 목록에서도 체크(다시 누르면 해제)"><input type="checkbox" id="fatClickCk" ${S.clickCheck ? 'checked' : ''}> 점 클릭 시 체크</label></div>
         </section>
-        <section class="fat-card fat-res"><div class="fat-h"><h3>결과</h3><button class="btn primary" id="fatUpload" disabled title="P-P Diameter를 선택한 프로젝트의 측정 공정(반복정밀도=5번, AWC=6번) X1/X2 값으로 저장">측정값 업로드</button></div><div class="fat-sum" id="fatSum"></div></section>
+        <section class="fat-card fat-res"><div class="fat-h"><h3>결과</h3><button class="btn primary" id="fatUpload" disabled title="P-P Diameter를 선택한 프로젝트의 측정 공정(반복정밀도 또는 AWC) X1/X2 값으로 저장">측정값 업로드</button></div><div class="fat-sum" id="fatSum"></div></section>
       <section class="fat-card fat-meas">
         <div class="fat-h"><h3>측정값</h3>
           <label class="fat-chk"><input type="checkbox" id="fatOutOnly"> OUT만 보기</label>
@@ -350,8 +350,8 @@
       + list.map(x => `<option value="${esc(x.name)}" ${!TI.manual && x.name === TI.proj ? 'selected' : ''}>${esc(x.label)}</option>`).join('')
       + `<option value="__manual" ${TI.manual ? 'selected' : ''}>✎ 직접 입력…</option>`;
     const pin = $('#fiProjIn'); pin.hidden = !TI.manual; if (TI.manual && document.activeElement !== pin) pin.value = TI.proj;
-    sel.title = TI.track === 'mfg' ? '배치된 모든 프로젝트 (장비 칸·배치예정존·패킹 칸, 제조 완료·품질검수단 포함)' : '배치된 프로젝트 중 현재 공정이 3~6번(FAT 셋업 ~ FAT 측정(AWC))인 프로젝트';
-    const up = $('#fatUpload'); if (up) { up.textContent = TI.track ? `측정값 업로드 (${TI.track === 'mfg' ? '제조' : '품질'})` : '측정값 업로드 (구분 선택)'; up.title = TI.track === 'mfg' ? 'P-P Diameter를 선택한 프로젝트의 제조 FAT 측정값(반복정밀도/AWC) X1/X2로 저장 — 제조 비밀번호' : 'P-P Diameter를 선택한 프로젝트의 측정 공정(반복정밀도=5번, AWC=6번) X1/X2 값으로 저장 — 품질 비밀번호'; }
+    sel.title = TI.track === 'mfg' ? '배치된 모든 프로젝트 (장비 칸·배치예정존·패킹 칸, 제조 완료·품질검수단 포함)' : '배치된 프로젝트 중 현재 공정이 FAT 셋업 ~ FAT 측정인 프로젝트';
+    const up = $('#fatUpload'); if (up) { up.textContent = TI.track ? `측정값 업로드 (${TI.track === 'mfg' ? '제조' : '품질'})` : '측정값 업로드 (구분 선택)'; up.title = TI.track === 'mfg' ? 'P-P Diameter를 선택한 프로젝트의 제조 FAT 측정값(반복정밀도/AWC) X1/X2로 저장 — 제조 비밀번호' : 'P-P Diameter를 선택한 프로젝트의 측정 공정(반복정밀도 또는 AWC) X1/X2 값으로 저장 — 품질 비밀번호'; }
     const m = infoMissing();
     $('#fiName').innerHTML = m.length ? `<span class="fi-wait">미입력: ${m.map(x => x[1]).join(', ')}</span>` : `<span>파일명</span><b>${esc(baseName())}</b>`;
   }

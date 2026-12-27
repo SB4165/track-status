@@ -95,7 +95,7 @@
       try { const j = await apiPost(body); applied++; setData(j); if (okMsg) toast(okMsg); return j; } catch (e) { toast(e.message, true); return null; } finally { S.busy--; setSync(); }
     }
     try { prepare(body); } catch (e) { toast(e.message, true); return null; }
-    body.user = LS.get('biz.user') || '';
+    body.user = getUser();
     applyLocal(body, S.data);
     SQ.add(body);
     if (okMsg) toast(okMsg);
@@ -165,7 +165,7 @@
     }
   }
   // while something is being typed the page behind is updated later (when the field is left), so a background reload never clears it
-  const typing = () => { const e = document.activeElement; return !!e && e !== document.body && /^(INPUT|TEXTAREA|SELECT)$/.test(e.tagName) && e.id !== 'bzQ' && !/^(checkbox|radio|file|button)$/.test(e.type) && !!e.closest('#bzView, #overlay, #fpop'); };
+  const typing = () => { const e = document.activeElement; return !!e && e !== document.body && /^(INPUT|TEXTAREA|SELECT)$/.test(e.tagName) && !/^(checkbox|radio|file|button)$/.test(e.type) && !!e.closest('#bzView, #overlay, #fpop'); };
   function setData(j) {
     S.data = j; SQ.live().forEach(o => { try { applyLocal(o.body, S.data); } catch (_) { /* gone on the server */ } });
     Object.keys(thumbCache).forEach(k => delete thumbCache[k]);
@@ -199,7 +199,7 @@
     const last = {}; D().actions.forEach(a => { if (a.by !== '자동 연동' && (!last[a.issueId] || a.at > last[a.issueId].at)) last[a.issueId] = a; });
     return D().issues.map(i => {
       const p = pm[i.project]; let tab = i.tab;
-      if (i.src !== 'manual') tab = p && D().slots[p.plant] ? p.plant : '';
+      if (i.src !== 'manual' || i.tab !== 'in') tab = p && D().slots[p.plant] ? p.plant : ''; // follows the equipment: moved -> its new plant, 배치 해제 -> not shown until placed again
       const ref = rm[i.project];
       const shipped = p ? p.shipped : !!(ref && ref.ship && ref.ship < today);
       const open = i.status !== '완료';
@@ -218,7 +218,7 @@
     list.filter(r => !r.shipped).forEach(r => {
       if (r.open) { o.open++; o[r.sk]++; }
       if (r.date && weekInfo(r.date).key === wk) o.wNew++;
-      if (r.doneAt && weekInfo(r.doneAt).key === wk) o.wDone++;
+      if (!r.open && r.doneAt && weekInfo(r.doneAt).key === wk) o.wDone++;
     });
     return o;
   }
@@ -248,6 +248,13 @@
     const t = S.loadedAt; const hm = t ? (t.getHours() < 12 ? '오전 ' : '오후 ') + String(((t.getHours() + 11) % 12) + 1).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0') : '';
     el.textContent = S.busy ? '저장 중…' : d ? (DEMO ? '데모 · ' : '') + '최종 동기화 ' + hm : '불러오는 중…';
     el.title = d ? '이슈 연동(부적합 관리대장): ' + (d.syncedAt || '-') + ' · 매 정각 자동' : '';
+  }
+  // 작성자: asked once per device, so every change has a name in the history
+  let asked = false;
+  function getUser() {
+    let u = LS.get('biz.user') || '';
+    if (!u && !asked) { asked = true; u = (prompt('작성자 이름을 입력하세요 (이 기기에 저장됩니다)', LS.get('track.user') || '') || '').trim().slice(0, 30); if (u) { LS.set('biz.user', u); renderUser(); } }
+    return u;
   }
   function renderUser() { $('#userName').textContent = LS.get('biz.user') || '이름 설정'; }
   // 사용자: 비즈타워 전용 목록 (트랙·개발과 별개) — 선택은 이 기기에 저장, 추가·삭제는 모든 PC 공유
@@ -315,7 +322,7 @@
   const bar = (o) => { const t = o.open || 1; return `<div class="bz-bar" aria-hidden="true">${['delay', 'todo', 'doing', 'hold'].map(k => o[k] ? `<i class="${ST[k][1]}" style="width:${(o[k] / t * 100).toFixed(1)}%"></i>` : '').join('')}</div>`; };
   const legend = () => `<div class="bz-legend">${['delay', 'todo', 'doing', 'hold'].map(k => `<span><i class="${ST[k][1]}"></i>${ST[k][0]}</span>`).join('')}</div>`;
   function kpiCard(t, list) {
-    const o = stats(list); const pl = D().projects.filter(p => p.plant === t && p.slot);
+    const o = stats(list); const pl = D().projects.filter(p => p.plant === t && p.slot && (S.incShip || !p.shipped));
     const nr = robotN(t), pr = pl.filter(p => p.slot > D().slots[t]).length;
     const sub = D().slots[t] ? `배치 ${pl.length - pr} / ${D().slots[t]}칸${nr ? ` · 로봇 ${pr} / ${nr}` : ''}` : '수기 입력';
     return `<button class="bz-kpi" data-go="${t}"><div class="hd"><b>${TABN[t]}</b><span>${sub}</span></div>
@@ -328,10 +335,11 @@
       <label class="ck"><input type="checkbox" data-opt="incShip" ${S.incShip ? 'checked' : ''}> 출하 장비 포함</label>
       <div class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><input type="search" id="bzQ" placeholder="프로젝트·내용·담당자 검색" value="${esc(S.q)}"></div></div>`;
   }
-  function bindToolbar(v, rerender) {
+  // onQ: redraws the list only, so the search box (and a Hangul syllable being typed in it) is left alone
+  function bindToolbar(v, rerender, onQ) {
     v.querySelectorAll('[data-group]').forEach(b => b.onclick = () => { S.group = b.dataset.group; LS.set('biz.group', S.group); rerender(); });
     v.querySelectorAll('[data-opt]').forEach(c => c.onchange = () => { S[c.dataset.opt] = c.checked; rerender(); });
-    const q = $('#bzQ', v); if (q) q.oninput = () => { S.q = q.value; clearTimeout(q._t); q._t = setTimeout(() => { rerender(); const n = $('#bzQ'); if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); } }, 250); };
+    const q = $('#bzQ', v); if (q) q.oninput = () => { S.q = q.value; clearTimeout(q._t); q._t = setTimeout(onQ, 250); };
   }
   function renderAll(v) {
     const all = rows();
@@ -351,7 +359,7 @@
     v.insertAdjacentHTML('afterbegin', `<div class="bz-vh">${capBtnHTML('all')}</div>`);
     v.querySelectorAll('[data-go]').forEach(b => b.onclick = () => { S.tab = b.dataset.go; LS.set('biz.tab', S.tab); render(); window.scrollTo(0, 0); });
     v.querySelectorAll('[data-proj]').forEach(b => b.onclick = () => { const p = projByName()[b.dataset.proj]; if (p) openProject(p.id); });
-    bindToolbar(v, () => renderAll($('#bzView')));
+    bindToolbar(v, () => renderAll($('#bzView')), () => { if ($('#gAll')) issueGrid($('#gAll'), visible(rows()), 'all', true); });
     issueGrid($('#gAll'), visible(all), 'all', true);
   }
   function plantModel(t) {
@@ -419,7 +427,8 @@
       <section class="bz-sec"><div class="bz-sh"><h3>${TABN[t]} 이슈</h3><span>미결 ${o.open} · 지연 ${o.delay}</span><span class="grow"></span>${capBtnHTML(t)}</div>${toolbar()}<div id="gMan"></div></section>`;
     v.dataset.tab = t;
     if (old && old.dataset.used) { $('#addBox').replaceWith(old); if (foc) foc.focus(); } else { bindAdd($('#addBox'), t); $('#addBox').addEventListener('input', e => { e.currentTarget.dataset.used = '1'; }); }
-    bindToolbar(v, () => { issueGrid($('#gMan'), visible(rows().filter(r => r.tab === t)), 'm' + t, false, true); });
+    const list = () => { if ($('#gMan')) issueGrid($('#gMan'), visible(rows().filter(r => r.tab === t)), 'm' + t, false, true); };
+    bindToolbar(v, () => { $$('[data-group]', v).forEach(b => b.classList.toggle('on', b.dataset.group === S.group)); list(); }, list);
     issueGrid($('#gMan'), visible(all), 'm' + t, false, true);
   }
 
@@ -479,12 +488,13 @@
     const rowsOut = (rs) => rs.map(r => { const h = rowHtml(r); ri++; return h; }).join('');
     if (groups) groups.forEach(x => { body += `<tr class="grp"><td colspan="${cols.length}"><b>${esc(x.gi.label)}</b>${x.gi.sub ? ` <span>${esc(x.gi.sub)}</span>` : ''} <em>${x.rs.length}건</em></td></tr>` + rowsOut(x.rs); });
     else body = rowsOut(list);
+    const w0 = $('.dt-wrap', el), pos = w0 ? [w0.scrollTop, w0.scrollLeft] : null; // a redraw keeps the place
     el.innerHTML = `<div class="dt-bar"><span class="dt-n">${list.length}건${nf ? ` · 필터 ${nf}` : ''}</span>${nf ? '<button class="btn sm" data-g="reset">필터 초기화</button>' : ''}
       <button class="btn sm dt-mob" data-g="mfilter">필터 · 정렬</button><button class="btn sm dt-pc" data-g="wreset">열 너비 초기화</button><button class="btn sm dt-pc" data-g="copy">선택 복사</button><button class="btn sm" data-g="xlsx">엑셀 다운로드</button></div>
       <div class="dt-wrap"><table class="bzt"><colgroup>${cols.map(c => `<col style="width:${wOf(c)}px">`).join('')}</colgroup>
       <thead><tr>${cols.map((c, ci) => `<th scope="col" data-c="${ci}" class="${g.f[c.k] ? 'flt' : ''}"><span class="th">${esc(c.label)}${g.sort && g.sort.k === c.k ? (g.sort.dir > 0 ? ' ▲' : ' ▼') : ''}</span>${c.act ? '' : `<button class="fb" data-fc="${ci}" aria-label="${esc(c.label)} 필터">▾</button>`}<span class="rz" data-rz="${ci}" title="드래그: 너비 조절 · 더블클릭: 자동 맞춤"></span></th>`).join('')}</tr></thead>
       <tbody>${body || `<tr><td colspan="${cols.length}" class="dt-none">표시할 이슈가 없습니다</td></tr>`}</tbody></table></div>`;
-    const tbl = $('table', el);
+    const tbl = $('table', el); if (pos) Object.assign($('.dt-wrap', el), { scrollTop: pos[0], scrollLeft: pos[1] });
     tbl.style.width = cols.reduce((s, c) => s + wOf(c), 0) + 'px';
     const saveW = () => LS.set('bz.w.' + o.key, JSON.stringify(g.w));
     // resize + auto-fit
@@ -546,7 +556,7 @@
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && !/INPUT|TEXTAREA|SELECT/.test((document.activeElement || {}).tagName || '') && !String(window.getSelection())) {
       const el = $$('.dt-wrap').map(w => w.parentElement).find(x => GS && $('td.sel', x)); if (el && el._copy) { e.preventDefault(); el._copy(); }
     }
-    if (e.key === 'Escape') { if (!$('#fpop.on') && !$('#overlay2').hidden) close2(); else if ($('#fpop.on')) closePop(); else if (!$('#overlay').hidden) closeModal(); }
+    if (e.key === 'Escape') { if (!$('#fpop.on') && !$('#overlay2').hidden) close2(); else if ($('#fpop.on')) closePop(); else if (!$('#overlay').hidden) tryClose(); }
   });
   function closePop() { const p = $('#fpop'); if (p) { p.className = ''; p.innerHTML = ''; } }
   function filterPop(el, o, g, c, mobile) {
@@ -672,7 +682,15 @@
   // ===================== modals =====================
   function openModal(narrow) { $('#overlay .sheet').classList.toggle('narrow', !!narrow); $('#overlay .sheet').classList.toggle('wide', !narrow); $('#overlay').hidden = false; document.body.style.overflow = 'hidden'; }
   function closeModal() { $('#overlay').hidden = true; document.body.style.overflow = ''; S.openIssue = null; S.openProject = null; }
-  $('#mClose').onclick = closeModal;
+  // typed but not saved in the open window (issue, 조치 기록, 이슈 추가)
+  const unsaved = () => {
+    if ($('#overlay').hidden) return false;
+    if (S.openIssue) { const s = IW.saved, t = issueTyped(); IW.saved = s; return !!(t.f.length || (t.st && t.st !== t.stRaw) || t.text.trim() || t.ast || t.pq.length); }
+    const c = $('#pAddBox [name=content]'); return !!(c && c.value.trim());
+  };
+  const tryClose = () => { if (unsaved() && !confirm('저장하지 않은 내용이 있습니다.\n저장하지 않고 닫을까요?')) return; closeModal(); };
+  window.addEventListener('beforeunload', e => { const c = $('#addBox [name=content]'); if (unsaved() || (c && c.value.trim())) { e.preventDefault(); e.returnValue = ''; } });
+  $('#mClose').onclick = tryClose;
   let close2cb = null;
   function open2(title, html, onCancel) { $('#m2Title').textContent = title; $('#m2Body').innerHTML = html; $('#overlay2').hidden = false; close2cb = onCancel || null; $$('[data-x]', $('#m2Body')).forEach(b => b.onclick = () => close2()); }
   function close2(ok) { $('#overlay2').hidden = true; $('#m2Body').innerHTML = ''; const cb = close2cb; close2cb = null; if (!ok && cb) cb(); }
@@ -870,7 +888,7 @@
       const s = e.target; const x = list.find(y => y.name === s.dataset.n); if (!x) return;
       if (s.classList.contains('pm-pl')) {
         if (!s.value) { if (!x.p || !(await unplace(x.p))) render(); return; }
-        mutate({ action: 'assign', name: x.name, plant: s.value }, `${x.name} → ${TABN[s.value]}`);
+        if (!(await mutate({ action: 'assign', name: x.name, plant: s.value }, `${x.name} → ${TABN[s.value]}`))) render(); // not placed: the list shows the real place again
       } else if (s.classList.contains('pm-sl') && x.p) mutate({ action: 'moveSlot', id: x.p.id, slot: +s.value }, '칸을 옮겼습니다');
     });
     $('#gPm').addEventListener('click', e => { if (e.target.closest('select')) e.stopPropagation(); }, true);
