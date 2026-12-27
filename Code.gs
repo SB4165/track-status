@@ -5,11 +5,10 @@
  */
 
 // ===== Config =====
-// Reference: BACKLOG STATUS > SYSTEM. Columns are located by header text (row 1), so moving columns is safe.
+// Reference: BACKLOG STATUS > SYSTEM + SYSTEM편성대기, read by backlogRead_ (Biz.gs). Columns are located by header text, so moving columns is safe.
 const REF_SPREADSHEET_ID = '1ez8RBOycLocLfoG9a0scsT6gZTJS-8ZSwmFm9AaV8Vo';
 const REF_SHEET_NAME = 'SYSTEM';
 const REF_SHEET_GID = 1125892369; // fallback if the tab is renamed
-const REF_HEAD = { name: 'PROJECT NO.', type: 'TYPE', ship: 'Factory Out Date' };
 let REF_FILTER_TEXT = 'TRACK'; // checked in the TYPE column (개발: column O, see useWs_)
 // nonconformance (부적합) source: one-way sheet -> web; only rows whose 발주 프로젝트명 matches a track project
 const NCR_SPREADSHEET_ID = '1hWRxLYkJfPEBfItSNKv7IFuSOFcLI35b9jCHnKVRBtE';
@@ -140,7 +139,6 @@ const DEV_LAYOUT = [
   ['note-1', 'note', '', '기타사항', 824, 8, 168, 468, true],
 ];
 const DEV_REF_COL = 15; // BACKLOG SYSTEM sheet column O: '개발' (filter, shown as 구분)
-const DEV_TYPE_COL = 10; // column J: equipment TYPE shown for 개발
 function useWs_(ws) {
   WS = ws === 'dev' ? 'dev' : 'track';
   DB_ = null;
@@ -549,49 +547,12 @@ function getProjectNames_(refresh) {
   return getRefRows_(refresh).map(r => r.name);
 }
 
-// Reference rows: { no (sheet order), name, type, ship } where TYPE contains TRACK
+// Reference rows from the hourly BACKLOG copy (Biz.gs): SYSTEM first, then SYSTEM편성대기 (no HISTORY)
+// 트랙: TYPE contains TRACK -> { no, name, type, ship, src } ; 개발: 개발/양산 = 개발 -> { no, name, type, cat, ship }
 function getRefRows_(refresh) {
-  if (WS === 'dev') { // 개발: SYSTEM + SYSTEM편성대기 rows with 개발/양산 = 개발, from the hourly BACKLOG copy (Biz.gs)
-    return backlog_(refresh).filter(r => r.src !== 'HISTORY' && r.cat.indexOf(REF_FILTER_TEXT) >= 0)
-      .map((r, i) => ({ no: i + 1, name: r.name, type: r.type, cat: r.cat, ship: r.ship }));
-  }
-  const cache = CacheService.getScriptCache();
-  if (!refresh) {
-    const hit = cache.get((WS === 'dev' ? 'DEV_refRows4' : 'refRows3'));
-    if (hit) return JSON.parse(hit);
-  }
-  const ref = SpreadsheetApp.openById(REF_SPREADSHEET_ID);
-  const sh = ref.getSheetByName(REF_SHEET_NAME) || ref.getSheets().find(s => s.getSheetId() === REF_SHEET_GID);
-  if (!sh) throw new Error('참조 시트(' + REF_SHEET_NAME + ')를 찾을 수 없습니다.');
-  const last = sh.getLastRow();
-  const lastCol = sh.getLastColumn();
-  if (last < 2) return [];
-  // find the header row (first 10 rows) and the columns by header text
-  const norm = v => String(v || '').replace(/\s+/g, ' ').trim().toUpperCase();
-  const top = sh.getRange(1, 1, Math.min(10, last), lastCol).getDisplayValues();
-  let hr = -1, col = {};
-  for (let i = 0; i < top.length && hr < 0; i++) {
-    const row = top[i].map(norm);
-    const c = {};
-    Object.keys(REF_HEAD).forEach(k => { c[k] = row.indexOf(norm(REF_HEAD[k])); });
-    if (c.name >= 0 && c.type >= 0) { hr = i; col = c; }
-  }
-  if (hr < 0) throw new Error('참조 시트에서 "' + REF_HEAD.name + '" / "' + REF_HEAD.type + '" 헤더를 찾을 수 없습니다.');
-  if (WS === 'dev') { col.type = DEV_REF_COL - 1; col.dtype = DEV_TYPE_COL - 1; } // 개발: O = '개발' filter, J = TYPE
-  const n = last - (hr + 1);
-  if (n < 1) return [];
-  const read = c => c >= 0 ? sh.getRange(hr + 2, c + 1, n, 1).getDisplayValues().map(r => String(r[0] || '').trim()) : [];
-  const names = read(col.name), types = read(col.type), ships = read(col.ship), dtypes = WS === 'dev' ? read(col.dtype) : [];
-  const seen = {};
-  const rows = [];
-  names.forEach((name, i) => {
-    const type = types[i] || '';
-    if (!name || type.toUpperCase().indexOf(REF_FILTER_TEXT) === -1 || seen[name]) return;
-    seen[name] = true;
-    rows.push(WS === 'dev' ? { no: rows.length + 1, name: name, type: dtypes[i] || '', cat: type, ship: ships[i] || '' } : { no: rows.length + 1, name: name, type: type, ship: ships[i] || '' });
-  });
-  try { cache.put((WS === 'dev' ? 'DEV_refRows4' : 'refRows3'), JSON.stringify(rows), 600); } catch (_) { /* too large */ }
-  return rows;
+  const rows = backlog_(refresh).filter(r => r.src !== 'HISTORY');
+  if (WS === 'dev') return rows.filter(r => r.cat.indexOf(REF_FILTER_TEXT) >= 0).map((r, i) => ({ no: i + 1, name: r.name, type: r.type, cat: r.cat, ship: r.ship }));
+  return rows.filter(r => r.type.toUpperCase().indexOf(REF_FILTER_TEXT) >= 0).map((r, i) => ({ no: i + 1, name: r.name, type: r.type, ship: r.ship, src: r.src }));
 }
 
 // ===== Read =====
