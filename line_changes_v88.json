@@ -1,0 +1,405 @@
+{
+ "Code.gs": [
+  [
+   1249,
+   1,
+   [
+    "// Hidden rows (gone / deleted) come after the rows on screen, so an old copy never takes the place of a row someone checked.",
+    "// part (optional): row -> 품명+품번. Rows with the same text but another part are different rows unless their number is the same too.",
+    "function matchRows_(db, src, noOf, keys, same, part) {"
+   ]
+  ],
+  [
+   1252,
+   0,
+   [
+    "  const off = d => !!(d.gone || d.deleted);",
+    "  const sameNo = (d, s) => !!s.no && noOf(d) === s.no, alike = (d, s) => !part || !part(d) || !part(s) || part(d) === part(s);"
+   ]
+  ],
+  [
+   1256,
+   2,
+   [
+    "    [false, true].forEach(h => [sameNo, alike].forEach(fit => src.forEach((s, j) => {",
+    "      const l = !hit[j] && sk[j] && by[sk[j]]; if (!l) return;",
+    "      const i = l.filter(x => !used[x] && off(db[x]) === h && fit(db[x], s))[0]; if (i !== undefined) take(j, i);",
+    "    })));"
+   ]
+  ],
+  [
+   1261,
+   1,
+   [
+    "  src.forEach((s, j) => { if (hit[j] || !s.no || !no[s.no]) return; const i = no[s.no].filter(x => !used[x] && same(db[x], s))[0]; if (i !== undefined) take(j, i); });"
+   ]
+  ],
+  [
+   1264,
+   1,
+   [
+    "// month and day only: the same date reads '12/29', '2026.12.29' or '2026. 1. 5' depending on the cell format",
+    "const dayKey_ = (v) => { const p = String(v || '').match(/\\d+/g) || [], i = p.length > 2 && p[2].length < 4 ? 1 : 0; return p.length < 2 ? ncrNorm_(v) : ('0' + p[i]).slice(-2) + ('0' + p[i + 1]).slice(-2); };",
+    "const rowKey_ = (fs, need) => (o => (need && !ncrNorm_(o[need]) ? '' : fs.map(f => (f === 'date' ? dayKey_ : ncrNorm_)(o[f])).join('|')));"
+   ]
+  ],
+  [
+   1287,
+   1,
+   [
+    "  ].map(inYear), (d, s) => ncrNorm_(d.project) === ncrNorm_(s.project) && (d.content && ncrNorm_(d.content) === ncrNorm_(s.content) || dayKey_(d.date) === dayKey_(s.date) && ncrNorm_(d.item + d.partNo) === ncrNorm_(s.item + s.partNo)));"
+   ]
+  ]
+ ],
+ "Biz.gs": [
+  [
+   7,
+   0,
+   [
+    " * Shipped: ship date passed AND no open issue left (or 수동 출하); equipment with open issues stays on the board."
+   ]
+  ],
+  [
+   23,
+   1,
+   [
+    "  BizIssues: ['id', 'src', 'srcNo', 'tab', 'date', 'project', 'type', 'content', 'cause', 'blame', 'owner', 'srcAction', 'due', 'doneAt', 'status', 'deleted', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy', 'srcOwner', 'item', 'partNo'], // deleted: user / auto (자체처리·정상진행) / gone (left the sheet); srcOwner: 담당자 in the sheet at the last sync; item / partNo: 품명 / 품번"
+   ]
+  ],
+  [
+   55,
+   1,
+   [
+    "  if (sh && name === 'BizIssues' && !BIZ_HEAD_OK_) { // before v85: no srcOwner column, before v88: no item / partNo columns"
+   ]
+  ],
+  [
+   58,
+   1,
+   [
+    "    if (String(sh.getRange(1, h.length).getValue()) !== h[h.length - 1]) sh.getRange(1, 1, 1, h.length).setValues([h]).setFontWeight('bold');"
+   ]
+  ],
+  [
+   292,
+   0,
+   [
+    "  const list = bizRead_('BizIssues').filter(i => !i.deleted);",
+    "  const open = {}; list.forEach(i => { if (i.status !== '완료') open[i.project] = 1; }); // projects with an open issue (수입검사 included)"
+   ]
+  ],
+  [
+   295,
+   1,
+   [
+    "    return { id: p.id, name: p.name, type: ref.type || p.type, ship: ref.ship || '', plant: p.plant, slot: p.slot ? Number(p.slot) : null, shipMode: p.shipMode, shipped: p.shipMode === 'ship' || (p.shipMode !== 'active' && autoShip && !open[p.name]), autoShip: autoShip };"
+   ]
+  ],
+  [
+   299,
+   1,
+   [
+    "  const issues = list.map(i => { delete i._row; delete i.deleted; delete i.srcOwner; i.photos = photos['n:' + i.id] || 0; return i; });"
+   ]
+  ],
+  [
+   459,
+   1,
+   [
+    "  bizHist_(b.user, 'delete', cur.project + ' · ' + cur.content.slice(0, 40) + (cur.src !== 'manual' ? ' (연동 ' + cur.src + (cur.srcNo ? ' NO.' + cur.srcNo : '') + ' 숨김)' : ''));"
+   ]
+  ],
+  [
+   547,
+   0,
+   [
+    "    item: find('품명', '품명'), partNo: find('', '품번'),"
+   ]
+  ],
+  [
+   549,
+   1,
+   [
+    "  const data = {}; // only the needed columns are read (much faster than the whole sheet)"
+   ]
+  ],
+  [
+   554,
+   4,
+   [
+    "    const o = { no: g('no'), project: g('project'), content: g('content'), year: year };",
+    "    if (!o.project || (!o.no && !o.content)) continue; // a row typed without the NO. formula is read too (rows are paired by content)",
+    "    if (o.no) o.no = yearNo_(year, o.no); // NO. restarts at 1 every year (2027 on: 'YYYY-NO')",
+    "    o.date = bizDate_(g('date'), year); o.type = g('type'); o.cause = g('cause'); o.blame = g('blame'); o.owner = g('owner'); o.action = g('action');",
+    "    o.item = g('item').replace(/\\s*\\n\\s*/g, ' '); o.partNo = g('partNo').replace(/\\s*\\n\\s*/g, ' ');"
+   ]
+  ],
+  [
+   571,
+   1,
+   [
+    "  const F = ['date', 'project', 'type', 'content', 'cause', 'blame', 'srcAction', 'item', 'partNo'];",
+    "  const part = o => bizNorm_(o.item + o.partNo), key1 = rowKey_(['date', 'project', 'item', 'partNo', 'content', 'cause', 'blame']); // the same text on several parts = several issues"
+   ]
+  ],
+  [
+   575,
+   2,
+   [
+    "      o => (part(o) ? key1(o) : ''), rowKey_(['date', 'project', 'type', 'content', 'cause', 'blame']), rowKey_(['date', 'project', 'content'], 'content'),",
+    "    ], (d, o) => bizNorm_(d.project) === bizNorm_(o.project) && (d.content && bizNorm_(d.content) === bizNorm_(o.content) || dayKey_(d.date) === dayKey_(o.date) && (part(d) && part(o) ? part(d) === part(o) : bizNorm_(d.cause + d.blame) === bizNorm_(o.cause + o.blame))), part);"
+   ]
+  ],
+  [
+   583,
+   0,
+   [
+    "        if (!part(ex) && part(o)) { ex.item = o.item; ex.partNo = o.partNo; ch = true; } // rows saved before v88: filled in once, not counted as a change"
+   ]
+  ],
+  [
+   585,
+   1,
+   [
+    "        const nv = { date: o.date, project: o.project, type: o.type, content: o.content, cause: o.cause, blame: o.blame, srcAction: o.action, item: o.item, partNo: o.partNo };"
+   ]
+  ],
+  [
+   596,
+   2,
+   [
+    "        srcAction: o.action, due: '', doneAt: '', status: '미조치', deleted: '', createdAt: t, createdBy: 'auto', updatedAt: '', updatedBy: '', srcOwner: o.owner, item: o.item, partNo: o.partNo })[k2]));",
+    "      acts.push([bizId_('BA') + acts.length, id, t, '자동 연동', src.label + ' 부적합 관리대장 ' + (o.no ? 'NO.' + o.no : '(NO. 없음)') + ' 등록' + (o.action ? ' (조치사항: ' + o.action + ')' : ''), '미조치']);"
+   ]
+  ],
+  [
+   600,
+   1,
+   [
+    "    const ys = {}; rows.forEach(o => { ys[o.year] = 1; });"
+   ]
+  ]
+ ],
+ "biz.js": [
+  [
+   123,
+   1,
+   []
+  ],
+  [
+   133,
+   1,
+   [
+    "        p.plant = b.plant; p.slot = n ? b.slot : null;"
+   ]
+  ],
+  [
+   140,
+   1,
+   [
+    "      case 'setShip': { const p = P.find(x => x.id === b.id); if (p) p.shipMode = b.mode; break; }"
+   ]
+  ],
+  [
+   167,
+   0,
+   [
+    "    const op = openOf(d); d.projects.forEach(p => { p.autoShip = !!(p.ship && p.ship < today); p.shipped = p.shipMode === 'ship' || (p.shipMode !== 'active' && p.autoShip && !op[p.name]); });"
+   ]
+  ],
+  [
+   168,
+   0,
+   [
+    "  // projects with an open issue: they stay on the board after the ship date (same rule as Biz.gs bizBoot_)",
+    "  const openOf = d => { const m = {}; d.issues.forEach(i => { if (i.status !== '완료') m[i.project] = 1; }); return m; };"
+   ]
+  ],
+  [
+   202,
+   0,
+   [
+    "  const partOf = r => [r.item, r.partNo].filter(x => x && x !== '-').join(' · '); // 품명 · 품번: tells issues with the same text apart"
+   ]
+  ],
+  [
+   206,
+   1,
+   [
+    "    const today = D().today, pm = projByName(), rm = refByName(), op = openOf(D());"
+   ]
+  ],
+  [
+   212,
+   1,
+   [
+    "      const shipped = p ? p.shipped : !!(ref && ref.ship && ref.ship < today && !op[i.project]);"
+   ]
+  ],
+  [
+   222,
+   1,
+   [
+    "    return list.filter(r => (S.incDone || r.open) && (S.incShip || !r.shipped) && (!q || [r.project, r.type, r.content, r.item, r.partNo, r.owner, r.cause, r.blame, r.last].join(' ').toUpperCase().includes(q)));"
+   ]
+  ],
+  [
+   322,
+   0,
+   [
+    "    const w0 = $('#bzView .dt-wrap'), pos = w0 && S.drawn === S.tab ? [w0.scrollTop, w0.scrollLeft] : null; S.drawn = S.tab; // same tab drawn again: the table keeps its place"
+   ]
+  ],
+  [
+   329,
+   0,
+   [
+    "    const w1 = pos && $('#bzView .dt-wrap'); if (w1) Object.assign(w1, { scrollTop: pos[0], scrollLeft: pos[1] });"
+   ]
+  ],
+  [
+   345,
+   1,
+   [
+    "      <div class=\"search\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"M20 20l-3.5-3.5\"/></svg><input type=\"search\" id=\"bzQ\" placeholder=\"프로젝트·내용·품번·담당자 검색\" value=\"${esc(S.q)}\"></div></div>`;"
+   ]
+  ],
+  [
+   384,
+   0,
+   [
+    "  const shipPast = p => p.autoShip && !p.shipped && p.shipMode !== 'active'; // past its ship date, still shown because of open issues"
+   ]
+  ],
+  [
+   389,
+   1,
+   [
+    "        <div class=\"hd\"><span class=\"no ${isRobot(p.plant, s) ? 'rb' : ''}\">${slotNo(p.plant, s)}</span><div class=\"nm\"><b>${esc(p.name)}</b><small>${esc(p.type)}${p.shipped ? ' · <em>출하</em>' : shipPast(p) ? `<span class=\"past\">출하일 ${md(p.ship)} 지남</span>` : ''}</small></div>${x.op.length ? `<span class=\"cnt ${x.d ? 'red' : ''}\" title=\"미결 이슈\">${x.op.length}</span>` : ''}${cap ? '' : `<span class=\"unp\" role=\"button\" data-un=\"${p.id}\" title=\"배치 해제\" aria-label=\"배치 해제\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M6 6l12 12M18 6L6 18\"/></svg></span>`}</div>"
+   ]
+  ],
+  [
+   391,
+   1,
+   [
+    "        <div class=\"lines\">${recent.length ? recent.map(r => `<div class=\"iss ${r.delay ? 'dl' : ''}\"><b>${md(r.date)}</b>${esc(r.content)}${partOf(r) ? ` <span class=\"pt\">${esc(partOf(r))}</span>` : ''}</div>`).join('') : `<div class=\"ok\">${x.rs.length ? '미결 이슈 없음' : '등록된 이슈 없음'}</div>`}</div></${tag}>`;"
+   ]
+  ],
+  [
+   412,
+   1,
+   [
+    "      <div class=\"bz-tools\"><div class=\"chips\">${chips.map(([k, l]) => `<button class=\"chip ${S.chip === k ? 'on' : ''}\" data-chip=\"${k}\">${l}<b>${m.cnt[k]}</b></button>`).join('')}</div><label class=\"ck\"><input type=\"checkbox\" data-opt=\"incShip\" ${S.incShip ? 'checked' : ''}> 출하 장비 포함</label><span class=\"bz-hint grow\">출하일이 지난 장비는 미결 이슈가 없으면 자동으로 빠집니다 · 카드를 누르면 이슈 목록${FINE ? ' · 끌면 자리 이동' : ''}</span><span class=\"bz-exb\"><button class=\"btn${m.ex ? '' : ' off'}\" data-ex=\"del\" title=\"마지막에 추가한 칸을 삭제합니다 (기본 ${D().slots[t]}칸은 유지)\">－ 칸 삭제</button><button class=\"btn${m.ex < EX_MAX ? '' : ' off'}\" data-ex=\"add\" title=\"맨 뒤에 배치 칸을 1칸 추가합니다 (최대 ${EX_MAX}칸)\">＋ 칸 추가</button></span>${capBtnHTML(t)}</div>"
+   ]
+  ],
+  [
+   500,
+   0,
+   [
+    "  const delMsg = r => `이 이슈를 삭제할까요?\\n${r.project} · ${r.content}${partOf(r) ? `\\n${partOf(r)}` : ''}`;"
+   ]
+  ],
+  [
+   505,
+   1,
+   [
+    "      { k: 'content', label: '이슈 내용', w: 300, get: r => r.content, cls: 'tw', html: r => esc(r.content) + (partOf(r) ? `<small>${esc(partOf(r))}</small>` : ''), copy: r => r.content + (partOf(r) ? `\\n(${partOf(r)})` : '') },"
+   ]
+  ],
+  [
+   519,
+   1,
+   [
+    "    const xcols = cols.filter(c => !c.act).flatMap(c => (c.k === 'content' ? [{ label: c.label, w: c.w, get: c.get }, { label: '품명', w: 150, get: r => r.item }, { label: '품번', w: 150, get: r => r.partNo }] : [c])); // Excel: 품명 and 품번 in their own columns",
+    "    Grid(el, { key: 'iss.' + key, cols, xcols, rows: list, groupBy, groupDesc: S.group !== 'project', defSort: { k: 'date', dir: -1 },"
+   ]
+  ],
+  [
+   524,
+   1,
+   [
+    "      if (!(await confirmBox(delMsg(r)))) return;"
+   ]
+  ],
+  [
+   614,
+   1,
+   [
+    "      if (a === 'xlsx') exportXlsx(o.file, o.xcols || cols.filter(c => !c.act), list, val);"
+   ]
+  ],
+  [
+   774,
+   1,
+   [
+    "    $('#mSlot').textContent = `${TABN[p.plant]}${p.slot ? ' ' + slotLb(p.plant, p.slot) : ''}${p.ship ? ' · 출하일 ' + p.ship : ''}${p.shipped ? ' · 출하' : shipPast(p) ? ' 지남 (미결 이슈가 있어 계속 표시)' : ''}`;"
+   ]
+  ],
+  [
+   782,
+   1,
+   [
+    "      <div class=\"bz-plist\">${rs.map(r => `<button class=\"bz-pi\" data-iid=\"${r.id}\"><span class=\"pill ${ST[r.sk][1]}\">${esc(r.stLabel)}</span><span class=\"d\">${md(r.date)}</span><span class=\"c\">${esc(r.content)}</span><span class=\"m\">${esc([partOf(r), r.cause].filter(Boolean).join(' · '))}${r.due ? ' · 예정 ' + md(r.due) : ''}${r.photos ? ' · 사진 ' + r.photos : ''}</span></button>`).join('') || '<div class=\"bz-empty sm\">등록된 이슈가 없습니다 · 부적합 관리대장에 등록되면 매 정각 자동으로 들어옵니다</div>'}</div>`;"
+   ]
+  ],
+  [
+   857,
+   1,
+   [
+    "    $('#mSlot').innerHTML = `<span class=\"src ${manual ? 'm' : ''}\">${manual ? '수기 입력' : '연동 · ' + SRCN[r.src] + (r.srcNo ? ' NO.' + esc(r.srcNo) : ' (NO. 없음)')}</span> ${TABN[r.tab]}${r.srcAction ? ' · 시트 조치사항: ' + esc(r.srcAction) : ''}`;"
+   ]
+  ],
+  [
+   865,
+   0,
+   [
+    "        ${partOf(r) ? `<label class=\"bz-f\"><span>품명 · 품번</span><textarea rows=\"1\" readonly>${esc(partOf(r))}</textarea></label>` : ''}"
+   ]
+  ],
+  [
+   867,
+   1,
+   [
+    "        ${manual ? '' : '<p class=\"bz-hint\">연동 항목(발생일·내용·품명·품번·원인·세부귀책)은 부적합 관리대장 값을 따릅니다</p>'}"
+   ]
+  ],
+  [
+   897,
+   1,
+   [
+    "    $('#iDel').onclick = async () => { if (await confirmBox(delMsg(r))) { const j = await mutate({ action: 'deleteIssue', id }, '삭제했습니다'); if (j) { if (S.openProject) openProject(S.openProject); else closeModal(); } } };"
+   ]
+  ],
+  [
+   936,
+   1,
+   [
+    "      <p class=\"bz-hint\">· 1공장(15칸 + 로봇 배치존 5칸) · 2공장(6칸) · 3공장(15칸), 공장 탭의 ＋ 칸 추가로 늘린 칸에 배치하면 두 부적합 관리대장(수입/공정, 품질검수(제조))에서 해당 프로젝트 이슈를 매 정각 가져옵니다 (조치사항이 자체처리·정상진행인 건 제외) · 수입검사 이슈는 수입검사 탭에서 직접 입력 · 출하일(Factory Out Date)이 지나고 미결 이슈가 없으면 자동 출하 처리 (프로젝트 창에서 바꿀 수 있음)</p></section>`;"
+   ]
+  ],
+  [
+   985,
+   1,
+   [
+    "    return `<table class=\"cap-t\"><thead><tr><th>발생일</th>${showTab ? '<th>구분</th>' : ''}<th>프로젝트 · TYPE</th><th>이슈 내용</th><th>원인</th><th>세부귀책</th><th>담당자</th><th>조치 예정일</th><th>상태</th><th>최근 조치</th></tr></thead><tbody>${L.map(r => `<tr><td>${md(r.date)}</td>${showTab ? `<td>${TABN[r.tab]}</td>` : ''}<td><b>${esc(r.project)}</b><small>${esc(r.type)}</small></td><td>${esc(r.content)}${partOf(r) ? `<small>${esc(partOf(r))}</small>` : ''}</td><td>${esc(r.cause)}</td><td>${esc(r.blame)}</td><td>${esc(r.owner)}</td><td>${r.due ? md(r.due) : '미정'}</td><td><span class=\"pill ${ST[r.sk][1]}\">${esc(r.stLabel)}</span></td><td>${esc(r.last)}</td></tr>`).join('')}</tbody></table>`;"
+   ]
+  ],
+  [
+   1068,
+   1,
+   [
+    "      return JSON.parse(JSON.stringify({ ok: true, projects: db.projects.map(p => { const r = db.refs.concat(BL).find(x => x.name === p.name) || {}; const auto = !!(r.ship && r.ship < today), op = db.issues.some(i => !i.deleted && i.project === p.name && i.status !== '완료'); return Object.assign({}, p, { type: r.type || p.type, ship: r.ship || '', shipped: p.shipMode === 'ship' || (p.shipMode !== 'active' && auto && !op), autoShip: auto }); }),"
+   ]
+  ]
+ ],
+ "style.css": [
+  [
+   1255,
+   0,
+   [
+    "/* v88: long 프로젝트 · 품명 · 품번 wrap (one multi-line cell made the whole table twice as wide) */",
+    ".ncr-tbl td:nth-child(7), .ncr-tbl td:nth-child(8), .ncr-tbl td:nth-child(9) { white-space: pre-line; min-width: 110px; max-width: 210px; overflow-wrap: anywhere; }"
+   ]
+  ]
+ ]
+}
