@@ -1202,10 +1202,29 @@ function ncrSheet_() {
 function yearNo_(year, no) { return Number(year) > 2026 ? year + '-' + no : String(no); }
 const ncrNorm_ = (v) => String(v || '').replace(/\s+/g, '').toUpperCase();
 // read the source tab (hidden rows included: getValues ignores row visibility); header row found by text
+// year tabs: '부적합 처리현황' (year from its title) and '부적합 처리현황 (2027)', newest two years. A tab that cannot be read is skipped
+// (its year stays out of `years`, so nothing of that year is hidden); an error is thrown only when no tab can be read.
 function readNcrSource_() {
-  const src = SpreadsheetApp.openById(NCR_SPREADSHEET_ID);
-  const sh = src.getSheetByName(NCR_SHEET_NAME) || src.getSheets().filter(x => x.getSheetId() === NCR_SHEET_GID)[0];
-  if (!sh) throw new Error('부적합 시트(' + NCR_SHEET_NAME + ')를 찾을 수 없습니다.');
+  const tabs = [];
+  SpreadsheetApp.openById(NCR_SPREADSHEET_ID).getSheets().forEach(sh => {
+    const m = sh.getName().replace(/\s+/g, '').match(/^부적합처리현황(?:\((20\d{2})년?\))?$/);
+    if (!m && sh.getSheetId() !== NCR_SHEET_GID) return;
+    let y = m && m[1] ? Number(m[1]) : 0;
+    if (!y) { const t = sh.getLastRow() ? sh.getRange(1, 1, 1, sh.getLastColumn()).getDisplayValues()[0].join(' ').match(/(20\d{2})\s*년/) : null; y = t ? Number(t[1]) : 2026; }
+    if (y >= 2026 && !tabs.some(t => t.y === y)) tabs.push({ sh: sh, y: y });
+  });
+  if (!tabs.length) throw new Error('부적합 시트(' + NCR_SHEET_NAME + ')를 찾을 수 없습니다.');
+  const out = [], errs = [];
+  out.years = [];
+  tabs.sort((a, b) => a.y - b.y).slice(-2).forEach(t => {
+    try { readNcrTab_(t.sh, t.y).forEach(o => out.push(o)); out.years.push(t.y); }
+    catch (e) { errs.push(t.sh.getName() + ': ' + (e.message || e)); }
+  });
+  if (!out.years.length) throw new Error(errs.join(' / '));
+  if (errs.length) console.error('ncr source ' + errs.join(' / '));
+  return out;
+}
+function readNcrTab_(sh, yr) {
   const vals = sh.getDataRange().getDisplayValues();
   let hr = -1;
   for (let i = 0; i < Math.min(vals.length, 10); i++) { if (vals[i].some(c => ncrNorm_(c).indexOf('발주프로젝트') !== -1)) { hr = i; break; } }
@@ -1217,16 +1236,13 @@ function readNcrSource_() {
   if (col.done === undefined) col.done = col.no + 1;
   if (col.partNo !== undefined) col.qty = col.partNo + 1;
   if (col.project === undefined) throw new Error('발주 프로젝트 명 열을 찾을 수 없습니다.');
-  // NO. restarts at 1 every year: the year is taken from the title above the header ("2026년 부적합 처리 현황"); from 2027 on the key is 'YYYY-NO'
-  const ym = vals.slice(0, hr).map(r => r.join(' ')).join(' ').match(/(20\d{2})\s*년/), yr = ym ? Number(ym[1]) : 0;
-  const out = vals.slice(hr + 1).map(r => {
+  // NO. restarts at 1 every year: from 2027 on the key is 'YYYY-NO'
+  return vals.slice(hr + 1).map(r => {
     const o = {};
     Object.keys(col).forEach(f => { o[f] = String(r[col[f]] === undefined ? '' : r[col[f]]).trim(); });
     if (o.no) o.no = yearNo_(yr, o.no);
     return o;
   }).filter(o => o.no && o.project);
-  out.year = yr > 2026 ? yr : 2026;
-  return out;
 }
 // ---------- pairing saved rows with sheet rows ----------
 // The sheet's NO. is a row-number formula: adding or deleting a row shifts every later number. Rows are therefore paired by content
@@ -1264,11 +1280,12 @@ function syncNcr_(b) {
   const db = readTable_('Ncr').filter(r => String(r.no) !== '').map(r => { const o = { _row: r._row }; H.forEach(k => { o[k] = String(r[k] === undefined || r[k] === null ? '' : r[k]); }); o.done = isTrue_(r.done); return o; });
   db.sort((x, y) => (x.gone ? 1 : 0) - (y.gone ? 1 : 0) || x._row - y._row);
   const live = db.filter(r => !r.gone).length;
+  const inYear = f => (o => { const k = f(o); return k && noYear_(o.no) + '|' + k; }); // dates have no year: never pair rows of different years
   const m = matchRows_(db, rows, d => d.no, [
     rowKey_(['date', 'project', 'item', 'partNo', 'qty', 'vendor', 'defect', 'finder', 'content']),
     rowKey_(['date', 'project', 'item', 'partNo', 'defect', 'content'], 'content'),
     rowKey_(['date', 'project', 'content'], 'content'),
-  ], (d, s) => ncrNorm_(d.project) === ncrNorm_(s.project) && (d.content && ncrNorm_(d.content) === ncrNorm_(s.content) || d.date === s.date && ncrNorm_(d.item + d.partNo) === ncrNorm_(s.item + s.partNo)));
+  ].map(inYear), (d, s) => ncrNorm_(d.project) === ncrNorm_(s.project) && (d.content && ncrNorm_(d.content) === ncrNorm_(s.content) || d.date === s.date && ncrNorm_(d.item + d.partNo) === ncrNorm_(s.item + s.partNo)));
   const n = { added: 0, filled: 0, done: 0, moved: 0, hidden: 0 }, add = [], dirty = {};
   const base = 'N' + Date.now().toString(36); let seq = 0;
   const newId = () => base + (seq++).toString(36);
@@ -1284,7 +1301,7 @@ function syncNcr_(b) {
     if (!d.id) { d.id = newId(); ch = true; }
     if (ch) { d.syncedAt = t; dirty[d._row] = d; }
   });
-  const gone = m.left.filter(d => !d.gone && noYear_(d.no) === (src.year || 2026));
+  const gone = m.left.filter(d => !d.gone && src.years.indexOf(noYear_(d.no)) !== -1);
   if (goneOk_(gone.length, live)) gone.forEach(d => { d.gone = t; n.hidden++; dirty[d._row] = d; });
   else console.warn('ncr sync ' + WS + ': ' + gone.length + '/' + live + ' rows missing in the sheet - not hidden');
   db.forEach(d => { if (!d.id) { d.id = newId(); dirty[d._row] = d; } });
