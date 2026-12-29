@@ -562,6 +562,7 @@
   // 통합 compact cells: packing area y 235..623 split into 4 rows (2 x 배치예정, 2 x 패킹); rows of the source grid start at y 235 / 433
   const MINI = { top: 235, h: 92.5, gap: 6, split: 300 };
   function renderBoard() {
+    if (DEV && state.dragPid) { state.dragStale = true; return; } // a redraw would cancel the drag: done when the card is dropped
     const d = state.data;
     const map = boardMap();
     const placed = Object.values(map);
@@ -630,7 +631,7 @@
       }
       if (it.type === 'pack') return mode === 'mfg' ? '' : `<div class="pl" ${mode === 'qa' ? `data-pack="${it.slot}"` : ''} style="${st}">${card(it.slot)}</div>`;
       if (it.type === 'plan') return mode === 'mfg' ? `<div class="pl" data-drop="${it.slot}" style="${st}">${card(it.slot)}</div>` : '';
-      if (it.type === 'slot') return `<div class="pl" ${mode === 'mfg' ? `data-drop="${it.slot}"` : ''} style="${st}">${card(it.slot)}</div>`;
+      if (it.type === 'slot') return `<div class="pl" ${mode === 'mfg' || DEV ? `data-drop="${it.slot}"` : ''} style="${st}">${card(it.slot)}</div>`;
       if (it.type === 'note') return `<div class="pl" style="${st}">${noteHTML(it)}</div>`;
       if (it.type === 'spec') return `<div class="pl" style="${st}">${specHTML(it)}</div>`;
       return '';
@@ -1470,6 +1471,20 @@
     confirmBox('배치를 해제할까요?', `${p.projectName} : ${slotName(p.slot)} → 미배치\n(공정 기록은 그대로 남습니다)`).then(ok => { if (ok) setSlot(p, ''); });
   }
 
+  // 개발: a card dropped on another slot moves there; an occupied slot swaps the two projects (two setSlot saves, sent together)
+  function moveDev(p, slot) {
+    const from = Number(p.slot), pid = p.id, occ = bySlot()[slot], oid = occ ? occ.id : '';
+    confirmBox(occ ? '두 프로젝트의 자리를 바꿀까요?' : '프로젝트를 이동할까요?', `${p.projectName} : ${slotName(from)} → ${slotName(slot)}${occ ? `\n${occ.projectName} : ${slotName(slot)} → ${slotName(from)}` : ''}`).then(async ok => {
+      if (!ok || (needKey() && !(await askKey()))) return;
+      const a = findProject(pid), m = bySlot(), b = m[slot]; // the board may have been refreshed while the window was open
+      if (!a || Number(a.slot) !== from || (b ? b.id : '') !== oid) { toast('그 사이 배치가 바뀌었습니다. 확인 후 다시 옮겨 주세요.', true); return; }
+      const put = (id, n, force, msg) => mutate({ action: 'setSlot', projectId: id, slot: n, force, occ: force ? oid : undefined }, msg, d => applySlot(d, id, n));
+      if (!b) { put(pid, slot, false, `${slotName(slot)}(으)로 이동했습니다`); return; }
+      mutate.hold = true; try { put(pid, slot, true, ''); } finally { mutate.hold = false; }
+      put(oid, from, false, '두 프로젝트의 자리를 바꿨습니다');
+    });
+  }
+
   function openSlotPicker(slot) {
     if (DEV) { openPickerDev({ slot }); return; }
     state.openProjectId = null;
@@ -1946,7 +1961,7 @@
     e.dataTransfer.setData('text/plain', c.dataset.pid); e.dataTransfer.effectAllowed = 'move';
     state.dragPid = c.dataset.pid; c.classList.add('dragging'); $('#plan').classList.add('dragmode');
   });
-  $('#plan').addEventListener('dragend', () => { state.dragPid = null; $$('#plan .dragging,#plan .drop-on').forEach(x => x.classList.remove('dragging', 'drop-on')); $('#plan').classList.remove('dragmode'); });
+  $('#plan').addEventListener('dragend', () => { state.dragPid = null; $$('#plan .dragging,#plan .drop-on').forEach(x => x.classList.remove('dragging', 'drop-on')); $('#plan').classList.remove('dragmode'); if (state.dragStale) { state.dragStale = false; renderBoard(); fitPlan(); } });
   $('#plan').addEventListener('dragover', e => {
     const t = e.target.closest('[data-pack],[data-drop]'); if (!t || !state.dragPid) return;
     e.preventDefault(); e.dataTransfer.dropEffect = 'move';
@@ -1961,6 +1976,7 @@
       const pid = e.dataTransfer.getData('text/plain') || state.dragPid; const slot = Number(d.dataset.drop);
       $$('#plan .drop-on').forEach(x => x.classList.remove('drop-on'));
       const p = findProject(pid); if (!p || Number(p.slot) === slot) return;
+      if (DEV) { moveDev(p, slot); return; }
       confirmBox(isPlan(slot) ? '배치예정존으로 이동하시겠습니까?' : '장비 칸으로 이동하시겠습니까?', `${p.projectName} : ${p.slot ? slotName(p.slot) : '미배치'} → ${slotName(slot)}`).then(ok => { if (ok) setSlot(p, slot); });
       return;
     }

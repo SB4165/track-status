@@ -308,6 +308,7 @@
 
   // ===================== render =====================
   function render() {
+    if (S.drag) { S.stale = true; return; } // a redraw would cancel the drag: done when the card is dropped
     S.stale = false;
     renderTabs(); setSync();
     const v = $('#bzView');
@@ -376,7 +377,7 @@
     const c = { delay: 0, todo: 0, doing: 0, hold: 0, done: 0 }; x.rs.forEach(r => { c[r.sk]++; });
     const recent = x.op.slice().sort((a, b) => (b.delay - a.delay) || (b.date || '').localeCompare(a.date || '')).slice(0, 3);
     const tag = cap ? 'div' : 'button';
-    return `<${tag} class="bz-card ${x.d ? 'warn' : ''} ${p.shipped ? 'ship' : ''}" ${cap ? '' : `data-pid="${p.id}"`}>
+    return `<${tag} class="bz-card ${x.d ? 'warn' : ''} ${p.shipped ? 'ship' : ''}" ${cap ? '' : `data-pid="${p.id}" data-at="${s}"${FINE ? ' draggable="true"' : ''}`}>
         <div class="hd"><span class="no ${s > D().slots[p.plant] ? 'rb' : ''}">${slotNo(p.plant, s)}</span><div class="nm"><b>${esc(p.name)}</b><small>${esc(p.type)}${p.shipped ? ' · <em>출하</em>' : ''}</small></div>${x.op.length ? `<span class="cnt ${x.d ? 'red' : ''}" title="미결 이슈">${x.op.length}</span>` : ''}${cap ? '' : `<span class="unp" role="button" data-un="${p.id}" title="배치 해제" aria-label="배치 해제"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></span>`}</div>
         <div class="cs">${['delay', 'todo', 'doing', 'hold', 'done'].filter(k => c[k]).map(k => `<span class="pill ${ST[k][1]}">${ST[k][0]} ${c[k]}</span>`).join('') || '<span class="pill st-none">이슈 0</span>'}</div>
         <div class="lines">${recent.length ? recent.map(r => `<div class="iss ${r.delay ? 'dl' : ''}"><b>${md(r.date)}</b>${esc(r.content)}</div>`).join('') : `<div class="ok">${x.rs.length ? '미결 이슈 없음' : '등록된 이슈 없음'}</div>`}</div></${tag}>`;
@@ -394,19 +395,58 @@
     for (let s = 1; s <= m.n + m.nr; s++) {
       const p = m.by[s], rb = s > m.n;
       const put = h => { if (rb) robots += h; else cards += h; };
-      if (!p) { if (S.chip === 'all') put(`<button class="bz-card empty ${rb ? 'rb' : ''}" data-slot="${s}"><span class="no">${slotNo(t, s)}</span><span>＋ ${rb ? '로봇' : '프로젝트'} 배치</span></button>`); continue; }
+      if (!p) { if (S.chip === 'all') put(`<button class="bz-card empty ${rb ? 'rb' : ''}" data-slot="${s}" data-at="${s}"><span class="no">${slotNo(t, s)}</span><span>＋ ${rb ? '로봇' : '프로젝트'} 배치</span></button>`); continue; }
       const x = m.info(p);
       if ((S.chip === 'delay' && !x.d) || (S.chip === 'open' && !x.op.length) || (S.chip === 'none' && x.op.length)) continue;
       put(cardHTML(p, s, x));
     }
     v.innerHTML = `${plantStats(m)}
-      <div class="bz-tools"><div class="chips">${chips.map(([k, l]) => `<button class="chip ${S.chip === k ? 'on' : ''}" data-chip="${k}">${l}<b>${m.cnt[k]}</b></button>`).join('')}</div><label class="ck"><input type="checkbox" data-opt="incShip" ${S.incShip ? 'checked' : ''}> 출하 장비 포함</label><span class="bz-hint grow">출하일이 지난 장비는 자동으로 빠집니다 · 카드를 누르면 이슈 목록</span>${capBtnHTML(t)}</div>
+      <div class="bz-tools"><div class="chips">${chips.map(([k, l]) => `<button class="chip ${S.chip === k ? 'on' : ''}" data-chip="${k}">${l}<b>${m.cnt[k]}</b></button>`).join('')}</div><label class="ck"><input type="checkbox" data-opt="incShip" ${S.incShip ? 'checked' : ''}> 출하 장비 포함</label><span class="bz-hint grow">출하일이 지난 장비는 자동으로 빠집니다 · 카드를 누르면 이슈 목록${FINE ? ' · 끌면 자리 이동' : ''}</span>${capBtnHTML(t)}</div>
       ${legend()}<section class="bz-cards g${t}" id="bzCards">${cards || '<div class="bz-empty">조건에 맞는 장비가 없습니다</div>'}</section>${m.nr && (robots || S.chip === 'all') ? `<h3 class="bz-zone">로봇 배치존 <span>${m.pr} / ${m.nr}칸</span></h3><section class="bz-cards g${t} rbz">${robots}</section>` : ''}`;
     v.querySelectorAll('[data-chip]').forEach(b => b.onclick = () => { S.chip = b.dataset.chip; render(); });
     v.querySelectorAll('[data-opt]').forEach(c => c.onchange = () => { S[c.dataset.opt] = c.checked; render(); });
     v.querySelectorAll('[data-pid]').forEach(b => b.onclick = e => { const u = e.target.closest('[data-un]'); if (u) unplace(D().projects.find(p => p.id === u.dataset.un)); else openProject(b.dataset.pid); });
     v.querySelectorAll('[data-slot]').forEach(b => b.onclick = () => openAssign(t, Number(b.dataset.slot)));
     fitCards();
+  }
+  // ---------- drag a card: another slot of the plant (occupied = swap) or another plant's tab (first free equipment slot) ----------
+  const FINE = (() => { try { return matchMedia('(pointer: fine)').matches; } catch (_) { return true; } })(); // mouse / trackpad only: on touch a drag is scrolling
+  const placedAt = (t, s) => D().projects.find(p => p.plant === t && p.slot === s); // shipped equipment included (hidden cards still hold their slot)
+  const freeSlot = t => { for (let s = 1; s <= (D().slots[t] || 0); s++) if (!placedAt(t, s)) return s; return 0; };
+  const dropAt = e => { // element under the pointer that takes the dragged card
+    if (!S.drag || !e.target.closest) return null;
+    const c = e.target.closest('#bzView [data-at]'); if (c) return +c.dataset.at === S.drag.slot ? null : c;
+    const b = e.target.closest('#bzTabs [data-tab]'); return b && D().slots[b.dataset.tab] && b.dataset.tab !== S.drag.plant ? b : null;
+  };
+  const dropMark = el => $$('.drop-on').forEach(x => { if (x !== el) x.classList.remove('drop-on'); });
+  document.addEventListener('dragstart', e => {
+    const c = e.target.closest && e.target.closest('#bzView .bz-card[draggable]'); if (!c) return;
+    const p = D().projects.find(x => x.id === c.dataset.pid); if (!p || !p.slot) return;
+    e.dataTransfer.setData('text/plain', p.name); e.dataTransfer.effectAllowed = 'move';
+    S.drag = { id: p.id, plant: p.plant, slot: p.slot }; c.classList.add('dragging'); document.body.classList.add('bz-drag');
+    $$('#bzTabs [data-tab]').forEach(b => b.classList.toggle('drop-to', !!D().slots[b.dataset.tab] && b.dataset.tab !== p.plant));
+  });
+  document.addEventListener('dragover', e => { const t = dropAt(e); dropMark(t); if (!t) return; e.preventDefault(); e.dataTransfer.dropEffect = 'move'; t.classList.add('drop-on'); });
+  document.addEventListener('drop', e => { const t = dropAt(e); if (!t) return; e.preventDefault(); const g = S.drag; if (t.dataset.at) moveCard(g, +t.dataset.at); else movePlant(g, t.dataset.tab); });
+  document.addEventListener('dragend', () => {
+    if (!S.drag) return; S.drag = null; dropMark(null); document.body.classList.remove('bz-drag');
+    $$('.dragging, .drop-to').forEach(x => x.classList.remove('dragging', 'drop-to')); if (S.stale) render();
+  });
+  const MOVED = '그 사이 배치가 바뀌었습니다. 확인 후 다시 옮겨 주세요.';
+  const stillAt = g => D().projects.find(x => x.id === g.id && x.plant === g.plant && x.slot === g.slot); // the data may have been refreshed while the window was open
+  async function moveCard(g, to) {
+    const p = stillAt(g); if (!p) return; const o = placedAt(g.plant, to), oid = o ? o.id : '';
+    const msg = `${p.name} : ${slotLb(g.plant, g.slot)} → ${slotLb(g.plant, to)}` + (o ? `\n${o.name}${o.shipped ? ' (출하 장비)' : ''} : ${slotLb(g.plant, to)} → ${slotLb(g.plant, g.slot)}` : '') + (o && o.shipped && !S.incShip ? '\n\n이 칸에는 화면에서 숨긴 출하 장비가 있습니다.' : '');
+    if (!(await confirmBox(msg, o ? '두 프로젝트의 자리를 바꿀까요?' : '프로젝트를 이동할까요?', '아니오', '예')) || !(await needKey())) return;
+    const n = placedAt(g.plant, to); if (!stillAt(g) || (n ? n.id : '') !== oid) { toast(MOVED, true); return; }
+    mutate({ action: 'moveSlot', id: g.id, slot: to }, o ? '두 프로젝트의 자리를 바꿨습니다' : `${slotLb(g.plant, to)}으로 이동했습니다`);
+  }
+  async function movePlant(g, t) {
+    const p = stillAt(g); if (!p) return; const s = freeSlot(t);
+    if (!s) { toast(`${TABN[t]}에 빈 칸이 없습니다.`, true); return; }
+    if (!(await confirmBox(`${p.name} : ${TABN[g.plant]} ${slotLb(g.plant, g.slot)} → ${TABN[t]} ${slotLb(t, s)}`, `${TABN[t]}으로 이동할까요?`, '아니오', '예')) || !(await needKey())) return;
+    if (!stillAt(g) || placedAt(t, s)) { toast(MOVED, true); return; }
+    mutate({ action: 'assign', name: p.name, plant: t, slot: s, type: p.type || '' }, `${p.name} → ${TABN[t]} ${slotLb(t, s)}`);
   }
   // cards fill the window: height = free space below the grid / number of rows (min 170px)
   function fitCards() {
@@ -695,9 +735,9 @@
   function open2(title, html, onCancel) { $('#m2Title').textContent = title; $('#m2Body').innerHTML = html; $('#overlay2').hidden = false; close2cb = onCancel || null; $$('[data-x]', $('#m2Body')).forEach(b => b.onclick = () => close2()); }
   function close2(ok) { $('#overlay2').hidden = true; $('#m2Body').innerHTML = ''; const cb = close2cb; close2cb = null; if (!ok && cb) cb(); }
   $('#m2Close').onclick = () => close2();
-  function confirmBox(msg) {
+  function confirmBox(msg, title, no, yes) {
     return new Promise(res => {
-      open2('확인', `<p class="bz-msg">${esc(msg)}</p><div class="bz-row end"><button class="btn" data-x>취소</button><button class="btn primary" id="cfOk">확인</button></div>`, () => res(false));
+      open2(title || '확인', `<p class="bz-msg">${esc(msg)}</p><div class="bz-row end"><button class="btn" data-x>${no || '취소'}</button><button class="btn primary" id="cfOk">${yes || '확인'}</button></div>`, () => res(false));
       $('#cfOk').onclick = () => { close2(true); res(true); };
     });
   }
