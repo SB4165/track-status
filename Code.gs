@@ -1202,14 +1202,14 @@ function ncrSheet_() {
 function yearNo_(year, no) { return Number(year) > 2026 ? year + '-' + no : String(no); }
 const ncrNorm_ = (v) => String(v || '').replace(/\s+/g, '').toUpperCase();
 // read the source tab (hidden rows included: getValues ignores row visibility); header row found by text
-// year tabs: '부적합 처리현황' (year from its title) and '부적합 처리현황 (2027)', newest two years. A tab that cannot be read is skipped
+// year tabs: '부적합 처리현황' (gid tab: collects every year since 2026, so its NO. stay plain numbers whatever its title says) and '부적합 처리현황 (2027)', newest two years. A tab that cannot be read is skipped
 // (its year stays out of `years`, so nothing of that year is hidden); an error is thrown only when no tab can be read.
 function readNcrSource_() {
   const tabs = [];
   SpreadsheetApp.openById(NCR_SPREADSHEET_ID).getSheets().forEach(sh => {
     const m = sh.getName().replace(/\s+/g, '').match(/^부적합처리현황(?:\((20\d{2})년?\))?$/);
     if (!m && sh.getSheetId() !== NCR_SHEET_GID) return;
-    let y = m && m[1] ? Number(m[1]) : 0;
+    let y = sh.getSheetId() === NCR_SHEET_GID ? 2026 : m && m[1] ? Number(m[1]) : 0;
     if (!y) { const t = sh.getLastRow() ? sh.getRange(1, 1, 1, sh.getLastColumn()).getDisplayValues()[0].join(' ').match(/(20\d{2})\s*년/) : null; y = t ? Number(t[1]) : 2026; }
     if (y >= 2026 && !tabs.some(t => t.y === y)) tabs.push({ sh: sh, y: y });
   });

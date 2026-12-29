@@ -3,7 +3,7 @@
  * Called from Code.gs doGet/doPost (ws === 'biz') and autoSyncNcr (hourly).
  * Own DB spreadsheet (Script Property BIZ_DB_ID, created on first use); password = WRITE_KEY (품질).
  * Projects: every BACKLOG project (SYSTEM + SYSTEM편성대기 + HISTORY) or a typed name; rows whose 사업장 contains 성남 are listed first.
- * Issues: synced one-way for projects placed in 1·2·3공장 from 수입/공정 부적합 (YYYY) + 품질검수(제조) 부적합 (YYYY)
+ * Issues: synced one-way for projects placed in 1·2·3공장 from 수입/공정 부적합 + 품질검수(제조) 부적합 (one tab for all years since 2026)
  *   (rows whose 조치사항 is 자체처리 / 정상진행 are skipped); 수입검사 issues are typed on the site.
  */
 const BIZ_SITE_TEXT = '성남';
@@ -29,10 +29,10 @@ const BIZ_SHEETS = {
   BizRefs: ['name', 'type', 'ship'],
   BizBacklog: ['src', 'name', 'type', 'ship', 'site', 'cat'],
 };
-// source sheets (newest year tab is picked automatically); fields located by header text
+// source sheets: the gid tab keeps collecting every year whatever its name is; a separate '… (YYYY)' tab is read too. Fields located by header text
 const BIZ_SRC = [
-  { key: 'io', label: '수입/공정', re: /^수입\/공정 부적합 \((\d{4})\)$/ },
-  { key: 'qa', label: '품질검수(제조)', re: /^품질검수\(제조\) 부적합 \((\d{4})\)$/ },
+  { key: 'io', label: '수입/공정', gid: 638838738, re: /^수입\/공정 부적합 \((\d{4})\)$/ },
+  { key: 'qa', label: '품질검수(제조)', gid: 8180077, re: /^품질검수\(제조\) 부적합 \((\d{4})\)$/ },
 ];
 
 // ---------- DB ----------
@@ -521,14 +521,14 @@ function bizSavePhotos_(issueId, actionId, photos, user) {
 
 // ---------- sync (sheet -> web, projects placed in 1·2·3공장 only) ----------
 // year tabs to read: the newest and the one before (so late changes to last year's rows still arrive), 2026 or later
-function bizYearTabs_(ss, re) {
-  const l = ss.getSheets().map(s => { const m = s.getName().match(re); return m ? { sh: s, y: Number(m[1]) } : null; }).filter(x => x && x.y >= 2026).sort((a, b) => a.y - b.y);
+function bizYearTabs_(ss, src) {
+  const l = ss.getSheets().map(s => { if (s.getSheetId() === src.gid) return { sh: s, y: 2026 }; const m = s.getName().match(src.re); return m ? { sh: s, y: Number(m[1]) } : null; }).filter(x => x && x.y >= 2026).sort((a, b) => a.y - b.y);
   return l.slice(-2);
 }
 // slow part of the sync (관리대장 file): read without the script lock
 function bizReadAll_() {
   const ss = SpreadsheetApp.openById(NCR_SPREADSHEET_ID), out = {};
-  BIZ_SRC.forEach(src => { out[src.key] = [].concat.apply([], bizYearTabs_(ss, src.re).map(t => bizReadSrc_(t.sh, t.y, src))); });
+  BIZ_SRC.forEach(src => { out[src.key] = [].concat.apply([], bizYearTabs_(ss, src).map(t => bizReadSrc_(t.sh, t.y, src))); });
   return out;
 }
 function bizReadSrc_(sh, year, src) {
