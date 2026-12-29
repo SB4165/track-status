@@ -58,3 +58,9 @@
 .bz-drag #bzView [data-at].drop-on { outline: 3px solid var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--surface)); }
 .bz-drag #bzView [data-at] * { pointer-events: none; }
 #bzTabs .drop-to { outline: 2px dashed var(--accent); outline-offset: -2px; } #bzTabs .drop-to.drop-on { outline: 3px solid var(--accent); background: color-mix(in srgb, var(--accent) 18%, var(--surface)); }
+/* v87: added slots · capture text stays on one line even if the web font cannot be embedded */
+.bz-legend + .bz-cards { margin-top: 10px; }
+.bz-exb { display: inline-flex; gap: 8px; } .bz-exb .off { opacity: .45; }
+.bz-card.empty .exl { font-size: 12px; font-weight: 700; color: var(--accent); }
+.cap .cap-h b, .cap .cap-h span, .cap .bz-legend span, .cap .stat .k, .cap .stat .v, .cap .pill, .cap .bz-card.empty span, .cap .bz-zone, .cap .cap-sub, .cap .bz-kpi .hd, .cap .bz-kpi .wk, .cap .bz-kpi small { white-space: nowrap; }
+@media (max-width: 760px) { .bz-exb { width: 100%; } .bz-exb .btn { flex: 1; justify-content: center; } }
