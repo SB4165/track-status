@@ -121,7 +121,6 @@
     if (!d) return;
     const today = d.today, me = LS.get('biz.user') || '';
     const ref = n => d.refs.find(r => r.name === n) || {};
-    const ship = p => { p.autoShip = !!(p.ship && p.ship < today); p.shipped = p.shipMode === 'ship' || (p.shipMode !== 'active' && p.autoShip); };
     const P = d.projects, I = d.issues, A = d.actions;
     const iss = id => I.find(x => x.id === id);
     const stTxt = (i, st) => { const prev = i.status; i.status = st; if (st === '완료' && !i.doneAt) i.doneAt = today; if (st !== '완료' && prev === '완료') i.doneAt = ''; return '상태 변경: ' + prev + ' → ' + st; };
@@ -131,14 +130,14 @@
         if (n) P.forEach(p => { if (p.plant === b.plant && p.slot === b.slot && p.name !== b.name) { p.plant = ''; p.slot = null; } });
         let p = P.find(x => x.name === b.name);
         if (!p) { const r = ref(b.name), sd = r.ship || b.ship || ''; p = { id: b.cid, name: b.name, type: r.type || b.type || '', ship: sd, shipMode: sd && sd < today ? 'active' : '' }; P.push(p); }
-        p.plant = b.plant; p.slot = n ? b.slot : null; ship(p);
+        p.plant = b.plant; p.slot = n ? b.slot : null;
         d.projects = P.filter(x => x.plant); break;
       }
       case 'unassign': d.projects = P.filter(x => x.id !== b.id); break;
       case 'moveSlot': { const p = P.find(x => x.id === b.id); if (!p) break; const o = P.find(x => x !== p && x.plant === p.plant && x.slot === b.slot); if (o) o.slot = p.slot; p.slot = b.slot; break; }
       case 'addSlot': d.extras = Object.assign({}, d.extras, { [b.plant]: Math.max((d.extras || {})[b.plant] || 0, b.slot - EX) }); break;
       case 'delSlot': if (((d.extras || {})[b.plant] || 0) >= b.slot - EX) d.extras = Object.assign({}, d.extras, { [b.plant]: b.slot - EX - 1 }); break;
-      case 'setShip': { const p = P.find(x => x.id === b.id); if (p) { p.shipMode = b.mode; ship(p); } break; }
+      case 'setShip': { const p = P.find(x => x.id === b.id); if (p) p.shipMode = b.mode; break; }
       case 'saveIssue': {
         const f = b.issue;
         if (f.id) {
@@ -165,7 +164,10 @@
       case 'addUser': if (!d.users.includes(b.name)) d.users.push(b.name); break;
       case 'removeUser': d.users = d.users.filter(u => u !== b.name); break;
     }
+    const op = openOf(d); d.projects.forEach(p => { p.autoShip = !!(p.ship && p.ship < today); p.shipped = p.shipMode === 'ship' || (p.shipMode !== 'active' && p.autoShip && !op[p.name]); });
   }
+  // projects with an open issue: they stay on the board after the ship date (same rule as Biz.gs bizBoot_)
+  const openOf = d => { const m = {}; d.issues.forEach(i => { if (i.status !== '완료') m[i.project] = 1; }); return m; };
   // while something is being typed the page behind is updated later (when the field is left), so a background reload never clears it
   const typing = () => { const e = document.activeElement; return !!e && e !== document.body && /^(INPUT|TEXTAREA|SELECT)$/.test(e.tagName) && !/^(checkbox|radio|file|button)$/.test(e.type) && !!e.closest('#bzView, #overlay, #fpop'); };
   function setData(j) {
@@ -200,17 +202,18 @@
     const first = new Date(mo.getFullYear(), mo.getMonth(), 1); const n = Math.ceil((mo.getDate() + ((first.getDay() + 6) % 7)) / 7);
     return { key: ymd(mo), label: `${mo.getMonth() + 1}월 ${n}주`, sub: `${md(ymd(mo))} – ${md(ymd(su))}` };
   }
+  const partOf = r => [r.item, r.partNo].filter(x => x && x !== '-').join(' · '); // 품명 · 품번: tells issues with the same text apart
   const projByName = () => { const m = {}; D().projects.forEach(p => { m[p.name] = p; }); return m; };
   const refByName = () => { const m = {}; D().refs.forEach(r => { m[r.name] = r; }); return m; };
   // view rows: tab (current), delay, status key, shipped
   function rows() {
-    const today = D().today, pm = projByName(), rm = refByName();
+    const today = D().today, pm = projByName(), rm = refByName(), op = openOf(D());
     const last = {}; D().actions.forEach(a => { if (a.by !== '자동 연동' && (!last[a.issueId] || a.at > last[a.issueId].at)) last[a.issueId] = a; });
     return D().issues.map(i => {
       const p = pm[i.project]; let tab = i.tab;
       if (i.src !== 'manual' || i.tab !== 'in') tab = p && D().slots[p.plant] ? p.plant : ''; // follows the equipment: moved -> its new plant, 배치 해제 -> not shown until placed again
       const ref = rm[i.project];
-      const shipped = p ? p.shipped : !!(ref && ref.ship && ref.ship < today);
+      const shipped = p ? p.shipped : !!(ref && ref.ship && ref.ship < today && !op[i.project]);
       const open = i.status !== '완료';
       const delay = (i.status === '미조치' || i.status === '조치중') && i.due && i.due < today ? Math.round((parse(today) - parse(i.due)) / 864e5) : 0;
       const sk = i.status === '완료' ? 'done' : i.status === '보류' ? 'hold' : delay ? 'delay' : i.status === '조치중' ? 'doing' : 'todo';
@@ -220,7 +223,7 @@
   }
   function visible(list) {
     const q = S.q.trim().toUpperCase();
-    return list.filter(r => (S.incDone || r.open) && (S.incShip || !r.shipped) && (!q || [r.project, r.type, r.content, r.owner, r.cause, r.blame, r.last].join(' ').toUpperCase().includes(q)));
+    return list.filter(r => (S.incDone || r.open) && (S.incShip || !r.shipped) && (!q || [r.project, r.type, r.content, r.item, r.partNo, r.owner, r.cause, r.blame, r.last].join(' ').toUpperCase().includes(q)));
   }
   function stats(list) {
     const wk = weekInfo(D().today).key, o = { open: 0, delay: 0, todo: 0, doing: 0, hold: 0, wNew: 0, wDone: 0 };
@@ -320,6 +323,7 @@
     if (S.drag) { S.stale = true; return; } // a redraw would cancel the drag: done when the card is dropped
     S.stale = false;
     renderTabs(); setSync();
+    const w0 = $('#bzView .dt-wrap'), pos = w0 && S.drawn === S.tab ? [w0.scrollTop, w0.scrollLeft] : null; S.drawn = S.tab; // same tab drawn again: the table keeps its place
     const v = $('#bzView');
     if (!S.data) { v.innerHTML = '<div class="bz-empty">불러오는 중…</div>'; return; }
     if (S.tab !== 'in') v.dataset.tab = '';
@@ -327,6 +331,7 @@
     else if (S.tab === '1' || S.tab === '2' || S.tab === '3') renderPlant(v, S.tab);
     else if (S.tab === 'in') renderManual(v, S.tab);
     else renderPm(v);
+    const w1 = pos && $('#bzView .dt-wrap'); if (w1) Object.assign(w1, { scrollTop: pos[0], scrollLeft: pos[1] });
     if (S.openIssue && !$('#overlay').hidden) { const r = rows().find(x => x.id === S.openIssue); if (r) openIssue(r.id, true); }
   }
   const bar = (o) => { const t = o.open || 1; return `<div class="bz-bar" aria-hidden="true">${['delay', 'todo', 'doing', 'hold'].map(k => o[k] ? `<i class="${ST[k][1]}" style="width:${(o[k] / t * 100).toFixed(1)}%"></i>` : '').join('')}</div>`; };
@@ -343,7 +348,7 @@
     return `<div class="bz-tools"><div class="seg" role="group" aria-label="묶음">${[['day', '일'], ['week', '주'], ['month', '월'], ['project', '프로젝트별']].map(([k, l]) => `<button class="${S.group === k ? 'on' : ''}" data-group="${k}">${l}</button>`).join('')}</div>
       <label class="ck"><input type="checkbox" data-opt="incDone" ${S.incDone ? 'checked' : ''}> 완료 포함</label>
       <label class="ck"><input type="checkbox" data-opt="incShip" ${S.incShip ? 'checked' : ''}> 출하 장비 포함</label>
-      <div class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><input type="search" id="bzQ" placeholder="프로젝트·내용·담당자 검색" value="${esc(S.q)}"></div></div>`;
+      <div class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><input type="search" id="bzQ" placeholder="프로젝트·내용·품번·담당자 검색" value="${esc(S.q)}"></div></div>`;
   }
   // onQ: redraws the list only, so the search box (and a Hangul syllable being typed in it) is left alone
   function bindToolbar(v, rerender, onQ) {
@@ -382,14 +387,15 @@
     ps.forEach(p => { const x = info(p); if (x.d) cnt.delay++; if (x.op.length) cnt.open++; else cnt.none++; });
     return { all, o, eq, rs, n, ex: exN(t), nr, pr, ps, by, info, cnt };
   }
+  const shipPast = p => p.autoShip && !p.shipped && p.shipMode !== 'active'; // past its ship date, still shown because of open issues
   function cardHTML(p, s, x, cap) {
     const c = { delay: 0, todo: 0, doing: 0, hold: 0, done: 0 }; x.rs.forEach(r => { c[r.sk]++; });
     const recent = x.op.slice().sort((a, b) => (b.delay - a.delay) || (b.date || '').localeCompare(a.date || '')).slice(0, 3);
     const tag = cap ? 'div' : 'button';
     return `<${tag} class="bz-card ${x.d ? 'warn' : ''} ${p.shipped ? 'ship' : ''}" ${cap ? '' : `data-pid="${p.id}" data-at="${s}"${FINE ? ' draggable="true"' : ''}`}>
-        <div class="hd"><span class="no ${isRobot(p.plant, s) ? 'rb' : ''}">${slotNo(p.plant, s)}</span><div class="nm"><b>${esc(p.name)}</b><small>${esc(p.type)}${p.shipped ? ' · <em>출하</em>' : ''}</small></div>${x.op.length ? `<span class="cnt ${x.d ? 'red' : ''}" title="미결 이슈">${x.op.length}</span>` : ''}${cap ? '' : `<span class="unp" role="button" data-un="${p.id}" title="배치 해제" aria-label="배치 해제"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></span>`}</div>
+        <div class="hd"><span class="no ${isRobot(p.plant, s) ? 'rb' : ''}">${slotNo(p.plant, s)}</span><div class="nm"><b>${esc(p.name)}</b><small>${esc(p.type)}${p.shipped ? ' · <em>출하</em>' : shipPast(p) ? `<span class="past">출하일 ${md(p.ship)} 지남</span>` : ''}</small></div>${x.op.length ? `<span class="cnt ${x.d ? 'red' : ''}" title="미결 이슈">${x.op.length}</span>` : ''}${cap ? '' : `<span class="unp" role="button" data-un="${p.id}" title="배치 해제" aria-label="배치 해제"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></span>`}</div>
         <div class="cs">${['delay', 'todo', 'doing', 'hold', 'done'].filter(k => c[k]).map(k => `<span class="pill ${ST[k][1]}">${ST[k][0]} ${c[k]}</span>`).join('') || '<span class="pill st-none">이슈 0</span>'}</div>
-        <div class="lines">${recent.length ? recent.map(r => `<div class="iss ${r.delay ? 'dl' : ''}"><b>${md(r.date)}</b>${esc(r.content)}</div>`).join('') : `<div class="ok">${x.rs.length ? '미결 이슈 없음' : '등록된 이슈 없음'}</div>`}</div></${tag}>`;
+        <div class="lines">${recent.length ? recent.map(r => `<div class="iss ${r.delay ? 'dl' : ''}"><b>${md(r.date)}</b>${esc(r.content)}${partOf(r) ? ` <span class="pt">${esc(partOf(r))}</span>` : ''}</div>`).join('') : `<div class="ok">${x.rs.length ? '미결 이슈 없음' : '등록된 이슈 없음'}</div>`}</div></${tag}>`;
   }
   function plantStats(m) {
     const o = m.o;
@@ -410,7 +416,7 @@
       put(cardHTML(p, s, x));
     }
     v.innerHTML = `${plantStats(m)}
-      <div class="bz-tools"><div class="chips">${chips.map(([k, l]) => `<button class="chip ${S.chip === k ? 'on' : ''}" data-chip="${k}">${l}<b>${m.cnt[k]}</b></button>`).join('')}</div><label class="ck"><input type="checkbox" data-opt="incShip" ${S.incShip ? 'checked' : ''}> 출하 장비 포함</label><span class="bz-hint grow">출하일이 지난 장비는 자동으로 빠집니다 · 카드를 누르면 이슈 목록${FINE ? ' · 끌면 자리 이동' : ''}</span><span class="bz-exb"><button class="btn${m.ex ? '' : ' off'}" data-ex="del" title="마지막에 추가한 칸을 삭제합니다 (기본 ${D().slots[t]}칸은 유지)">－ 칸 삭제</button><button class="btn${m.ex < EX_MAX ? '' : ' off'}" data-ex="add" title="맨 뒤에 배치 칸을 1칸 추가합니다 (최대 ${EX_MAX}칸)">＋ 칸 추가</button></span>${capBtnHTML(t)}</div>
+      <div class="bz-tools"><div class="chips">${chips.map(([k, l]) => `<button class="chip ${S.chip === k ? 'on' : ''}" data-chip="${k}">${l}<b>${m.cnt[k]}</b></button>`).join('')}</div><label class="ck"><input type="checkbox" data-opt="incShip" ${S.incShip ? 'checked' : ''}> 출하 장비 포함</label><span class="bz-hint grow">출하일이 지난 장비는 미결 이슈가 없으면 자동으로 빠집니다 · 카드를 누르면 이슈 목록${FINE ? ' · 끌면 자리 이동' : ''}</span><span class="bz-exb"><button class="btn${m.ex ? '' : ' off'}" data-ex="del" title="마지막에 추가한 칸을 삭제합니다 (기본 ${D().slots[t]}칸은 유지)">－ 칸 삭제</button><button class="btn${m.ex < EX_MAX ? '' : ' off'}" data-ex="add" title="맨 뒤에 배치 칸을 1칸 추가합니다 (최대 ${EX_MAX}칸)">＋ 칸 추가</button></span>${capBtnHTML(t)}</div>
       ${legend()}<section class="bz-cards g${t}" id="bzCards">${cards || '<div class="bz-empty">조건에 맞는 장비가 없습니다</div>'}</section>${m.nr && (robots || S.chip === 'all') ? `<h3 class="bz-zone">로봇 배치존 <span>${m.pr} / ${m.nr}칸</span></h3><section class="bz-cards g${t} rbz">${robots}</section>` : ''}`;
     v.querySelectorAll('[data-chip]').forEach(b => b.onclick = () => { S.chip = b.dataset.chip; render(); });
     v.querySelectorAll('[data-opt]').forEach(c => c.onchange = () => { S[c.dataset.opt] = c.checked; render(); });
@@ -498,12 +504,13 @@
   }
 
   // ===================== issue grid =====================
+  const delMsg = r => `이 이슈를 삭제할까요?\n${r.project} · ${r.content}${partOf(r) ? `\n${partOf(r)}` : ''}`;
   function issueGrid(el, list, key, showTab, delCol) {
     const cols = [
       { k: 'date', label: '발생일', w: 84, get: r => r.date, html: r => md(r.date) },
       showTab && { k: 'tab', label: '구분', w: 78, get: r => TABN[r.tab] },
       { k: 'project', label: '프로젝트 · TYPE', w: 170, get: r => r.project, html: r => `<b>${esc(r.project)}</b><small>${esc(r.type)}</small>`, copy: r => r.project + (r.type ? ' · ' + r.type : '') },
-      { k: 'content', label: '이슈 내용', w: 300, get: r => r.content, cls: 'tw' },
+      { k: 'content', label: '이슈 내용', w: 300, get: r => r.content, cls: 'tw', html: r => esc(r.content) + (partOf(r) ? `<small>${esc(partOf(r))}</small>` : ''), copy: r => r.content + (partOf(r) ? `\n(${partOf(r)})` : '') },
       { k: 'cause', label: '원인', w: 110, get: r => r.cause },
       { k: 'blame', label: '세부귀책', w: 100, get: r => r.blame },
       { k: 'owner', label: '담당자', w: 80, get: r => r.owner },
@@ -517,12 +524,13 @@
       : S.group === 'day' ? (r => ({ key: r.date || '0', label: r.date ? md(r.date) + ' (' + '일월화수목금토'[parse(r.date).getDay()] + ')' : '날짜 없음' }))
         : S.group === 'month' ? (r => ({ key: (r.date || '0').slice(0, 7), label: r.date ? Number(r.date.slice(5, 7)) + '월' : '날짜 없음' }))
           : (r => { if (!r.date) return { key: '0', label: '날짜 없음' }; const w = weekInfo(r.date); return { key: w.key, label: w.label, sub: w.sub }; });
-    Grid(el, { key: 'iss.' + key, cols, rows: list, groupBy, groupDesc: S.group !== 'project', defSort: { k: 'date', dir: -1 },
+    const xcols = cols.filter(c => !c.act).flatMap(c => (c.k === 'content' ? [{ label: c.label, w: c.w, get: c.get }, { label: '품명', w: 150, get: r => r.item }, { label: '품번', w: 150, get: r => r.partNo }] : [c])); // Excel: 품명 and 품번 in their own columns
+    Grid(el, { key: 'iss.' + key, cols, xcols, rows: list, groupBy, groupDesc: S.group !== 'project', defSort: { k: 'date', dir: -1 },
       onRow: r => openIssue(r.id), card: { top: ['status', showTab ? 'tab' : 'date'], title: 'content' }, file: '비즈타워_' + (TABN[key.replace(/^m/, '')] || '통합') + '_이슈' });
     el.onclick = async e => {
       const b = e.target.closest('[data-del]'); if (!b) return; e.stopPropagation();
       const r = list.find(x => x.id === b.dataset.del); if (!r) return;
-      if (!(await confirmBox(`이 이슈를 삭제할까요?\n${r.project} · ${r.content}`))) return;
+      if (!(await confirmBox(delMsg(r)))) return;
       mutate({ action: 'deleteIssue', id: r.id }, '삭제했습니다');
     };
   }
@@ -612,7 +620,7 @@
       if (a === 'reset') { g.f = {}; Grid(el, o); }
       if (a === 'wreset') { g.w = {}; saveW(); Grid(el, o); }
       if (a === 'copy') copy();
-      if (a === 'xlsx') exportXlsx(o.file, cols.filter(c => !c.act), list, val);
+      if (a === 'xlsx') exportXlsx(o.file, o.xcols || cols.filter(c => !c.act), list, val);
       if (a === 'mfilter') mobileFilter(el, o, g);
     };
     function cleanT(s) { return String(s ?? '').replace(/[\t\r\n]+/g, ' '); }
@@ -772,7 +780,7 @@
     S.openProject = pid; S.openIssue = null;
     const rs = rows().filter(r => r.project === p.name).sort((a, b) => (a.open === b.open ? (b.date || '').localeCompare(a.date || '') : a.open ? -1 : 1));
     const n = D().slots[p.plant];
-    $('#mSlot').textContent = `${TABN[p.plant]}${p.slot ? ' ' + slotLb(p.plant, p.slot) : ''}${p.ship ? ' · 출하일 ' + p.ship : ''}${p.shipped ? ' · 출하' : ''}`;
+    $('#mSlot').textContent = `${TABN[p.plant]}${p.slot ? ' ' + slotLb(p.plant, p.slot) : ''}${p.ship ? ' · 출하일 ' + p.ship : ''}${p.shipped ? ' · 출하' : shipPast(p) ? ' 지남 (미결 이슈가 있어 계속 표시)' : ''}`;
     $('#mTitle').innerHTML = `${esc(p.name)} <small class="mute">${esc(p.type)}</small>`;
     $('#mBody').innerHTML = `<div class="bz-row wr">
         ${n ? `<label class="bz-f inl"><span>칸 이동</span><select id="pSlot">${slotOpts(p.plant, p.slot)}</select></label>` : ''}
@@ -780,7 +788,7 @@
         <span class="grow"></span><button class="btn danger" id="pUn">배치 해제</button><button class="btn primary" id="pAdd">＋ 이슈 추가</button></div>
       <div id="pAddBox" class="bz-add in" hidden></div>
       <h3 class="bz-h3">이슈 ${rs.length}건 <span class="mute">미결 ${rs.filter(r => r.open).length}</span></h3>
-      <div class="bz-plist">${rs.map(r => `<button class="bz-pi" data-iid="${r.id}"><span class="pill ${ST[r.sk][1]}">${esc(r.stLabel)}</span><span class="d">${md(r.date)}</span><span class="c">${esc(r.content)}</span><span class="m">${esc(r.cause)}${r.due ? ' · 예정 ' + md(r.due) : ''}${r.photos ? ' · 사진 ' + r.photos : ''}</span></button>`).join('') || '<div class="bz-empty sm">등록된 이슈가 없습니다 · 부적합 관리대장에 등록되면 매 정각 자동으로 들어옵니다</div>'}</div>`;
+      <div class="bz-plist">${rs.map(r => `<button class="bz-pi" data-iid="${r.id}"><span class="pill ${ST[r.sk][1]}">${esc(r.stLabel)}</span><span class="d">${md(r.date)}</span><span class="c">${esc(r.content)}</span><span class="m">${esc([partOf(r), r.cause].filter(Boolean).join(' · '))}${r.due ? ' · 예정 ' + md(r.due) : ''}${r.photos ? ' · 사진 ' + r.photos : ''}</span></button>`).join('') || '<div class="bz-empty sm">등록된 이슈가 없습니다 · 부적합 관리대장에 등록되면 매 정각 자동으로 들어옵니다</div>'}</div>`;
     openModal(false);
     $$('[data-iid]', $('#mBody')).forEach(b => b.onclick = () => openIssue(b.dataset.iid));
     const sl = $('#pSlot'); if (sl) sl.onchange = () => mutate({ action: 'moveSlot', id: p.id, slot: +sl.value }, '칸을 옮겼습니다').then(() => { if (S.openProject) openProject(p.id); });
@@ -855,7 +863,7 @@
     const manual = r.src === 'manual', L = D().lists || { causes: [], blames: {} };
     const acts = D().actions.filter(a => a.issueId === id).sort((a, b) => b.at.localeCompare(a.at));
     const ro = manual ? '' : 'readonly';
-    $('#mSlot').innerHTML = `<span class="src ${manual ? 'm' : ''}">${manual ? '수기 입력' : '연동 · ' + SRCN[r.src] + ' NO.' + esc(r.srcNo)}</span> ${TABN[r.tab]}${r.srcAction ? ' · 시트 조치사항: ' + esc(r.srcAction) : ''}`;
+    $('#mSlot').innerHTML = `<span class="src ${manual ? 'm' : ''}">${manual ? '수기 입력' : '연동 · ' + SRCN[r.src] + (r.srcNo ? ' NO.' + esc(r.srcNo) : ' (NO. 없음)')}</span> ${TABN[r.tab]}${r.srcAction ? ' · 시트 조치사항: ' + esc(r.srcAction) : ''}`;
     $('#mTitle').innerHTML = `${esc(r.project)} <small class="mute">${esc(r.type)}</small>`;
     const opt = (list, v) => `<option value="">선택</option>${list.map(x => `<option ${x === v ? 'selected' : ''}>${esc(x)}</option>`).join('')}${v && !list.includes(v) ? `<option selected>${esc(v)}</option>` : ''}`;
     $('#mBody').innerHTML = `<div class="bz-det">
@@ -863,9 +871,10 @@
         <div class="g2"><label class="bz-f"><span>발생일</span><input type="date" name="date" value="${esc(r.date)}" ${ro}></label><label class="bz-f"><span>담당자</span><input name="owner" list="bzUserL2" value="${esc(r.owner)}"></label></div>
         ${manual ? `<div class="g2"><label class="bz-f"><span>프로젝트</span><input name="project" value="${esc(r.project)}"></label><label class="bz-f"><span>TYPE</span><input name="type" value="${esc(r.type)}"></label></div>` : ''}
         <label class="bz-f"><span>이슈 내용</span><textarea name="content" rows="3" ${ro}>${esc(r.content)}</textarea></label>
+        ${partOf(r) ? `<label class="bz-f"><span>품명 · 품번</span><textarea rows="1" readonly>${esc(partOf(r))}</textarea></label>` : ''}
         <div class="g2"><label class="bz-f"><span>원인 (불량 대분류)</span>${manual ? `<select name="cause">${opt(L.causes, r.cause)}</select>` : `<input value="${esc(r.cause)}" readonly>`}</label>
           <label class="bz-f"><span>세부귀책</span>${manual ? `<select name="blame">${opt(L.blames[r.cause] || [], r.blame)}</select>` : `<input value="${esc(r.blame)}" readonly>`}</label></div>
-        ${manual ? '' : '<p class="bz-hint">연동 항목(발생일·내용·원인·세부귀책)은 부적합 관리대장 값을 따릅니다</p>'}
+        ${manual ? '' : '<p class="bz-hint">연동 항목(발생일·내용·품명·품번·원인·세부귀책)은 부적합 관리대장 값을 따릅니다</p>'}
         <div class="g2"><label class="bz-f"><span>조치 예정일</span><input type="date" name="due" value="${esc(r.due)}"></label><label class="bz-f"><span>완료일</span><input type="date" name="doneAt" value="${esc(r.doneAt)}" placeholder="완료 시 자동"></label></div>
         <div class="bz-f"><span>상태</span><div class="seg4">${D().statuses.map(s => `<button class="${r.status === s ? 'on ' + ST[{ 미조치: 'todo', 조치중: 'doing', 완료: 'done', 보류: 'hold' }[s]][1] : ''}" data-st="${s}">${s}</button>`).join('')}</div>
           <p class="bz-hint">${r.delay ? `<b class="red">예정일이 ${r.delay}일 지났습니다 (지연)</b>` : '예정일이 지나면 목록에서 <b class="red">지연</b>으로 표시됩니다'}</p></div>
@@ -895,7 +904,7 @@
       if (st) { issue.status = st; prev.status = IW.raw.status; }
       IW.saved = 'lf'; mutate({ action: 'saveIssue', issue, prev }, '저장했습니다').then(j => { if (!j) IW.saved = ''; });
     };
-    $('#iDel').onclick = async () => { if (await confirmBox(`이 이슈를 삭제할까요?\n${r.project} · ${r.content}`)) { const j = await mutate({ action: 'deleteIssue', id }, '삭제했습니다'); if (j) { if (S.openProject) openProject(S.openProject); else closeModal(); } } };
+    $('#iDel').onclick = async () => { if (await confirmBox(delMsg(r))) { const j = await mutate({ action: 'deleteIssue', id }, '삭제했습니다'); if (j) { if (S.openProject) openProject(S.openProject); else closeModal(); } } };
     const pq = []; bindPhotos($('.bz-act', body), pq); IW.pq = pq;
     if (typed) issuePut(typed, pq);
     $('#aAdd').onclick = async () => {
@@ -934,7 +943,7 @@
     const assigned = D().projects.length;
     v.innerHTML = `<section class="bz-sec"><div class="bz-sh"><h3>성남 프로젝트 배치</h3><span>BACKLOG(SYSTEM · 편성대기) 사업장 = 성남 · ${D().refs.length}건 · 배치 ${assigned}건</span></div>
       <div class="bz-tools"><label class="ck"><input type="checkbox" id="pmAll" ${S.pmAll ? 'checked' : ''}> 출하일 지난 미배치 프로젝트도 보기</label><span class="grow"></span><button class="btn primary" id="pmAdd" title="BACKLOG 전체 검색 또는 직접 입력">＋ 프로젝트 배치</button>${DEMO ? '' : '<button class="btn" id="pmSync" title="1·2·3공장에 배치된 프로젝트의 이슈를 지금 가져옵니다 (평소에는 매 정각 자동)">이슈 지금 연동</button>'}</div><div id="gPm"></div>
-      <p class="bz-hint">· 1공장(15칸 + 로봇 배치존 5칸) · 2공장(6칸) · 3공장(15칸), 공장 탭의 ＋ 칸 추가로 늘린 칸에 배치하면 두 부적합 관리대장(수입/공정, 품질검수(제조))에서 해당 프로젝트 이슈를 매 정각 가져옵니다 (조치사항이 자체처리·정상진행인 건 제외) · 수입검사 이슈는 수입검사 탭에서 직접 입력 · 출하일(Factory Out Date)이 지나면 자동 출하 처리 (프로젝트 창에서 바꿀 수 있음)</p></section>`;
+      <p class="bz-hint">· 1공장(15칸 + 로봇 배치존 5칸) · 2공장(6칸) · 3공장(15칸), 공장 탭의 ＋ 칸 추가로 늘린 칸에 배치하면 두 부적합 관리대장(수입/공정, 품질검수(제조))에서 해당 프로젝트 이슈를 매 정각 가져옵니다 (조치사항이 자체처리·정상진행인 건 제외) · 수입검사 이슈는 수입검사 탭에서 직접 입력 · 출하일(Factory Out Date)이 지나고 미결 이슈가 없으면 자동 출하 처리 (프로젝트 창에서 바꿀 수 있음)</p></section>`;
     $('#pmAll').onchange = () => { S.pmAll = $('#pmAll').checked; render(); };
     $('#pmAdd').onclick = () => openAssign('', 0);
     const sy = $('#pmSync'); if (sy) sy.onclick = () => mutate({ action: 'sync' }, '이슈 연동을 마쳤습니다');
@@ -983,7 +992,7 @@
   function capIssueTable(list, showTab) {
     const L = list.slice().sort((a, b) => (b.delay - a.delay) || (b.date || '').localeCompare(a.date || ''));
     if (!L.length) return '<div class="bz-empty sm">미결 이슈가 없습니다</div>';
-    return `<table class="cap-t"><thead><tr><th>발생일</th>${showTab ? '<th>구분</th>' : ''}<th>프로젝트 · TYPE</th><th>이슈 내용</th><th>원인</th><th>세부귀책</th><th>담당자</th><th>조치 예정일</th><th>상태</th><th>최근 조치</th></tr></thead><tbody>${L.map(r => `<tr><td>${md(r.date)}</td>${showTab ? `<td>${TABN[r.tab]}</td>` : ''}<td><b>${esc(r.project)}</b><small>${esc(r.type)}</small></td><td>${esc(r.content)}</td><td>${esc(r.cause)}</td><td>${esc(r.blame)}</td><td>${esc(r.owner)}</td><td>${r.due ? md(r.due) : '미정'}</td><td><span class="pill ${ST[r.sk][1]}">${esc(r.stLabel)}</span></td><td>${esc(r.last)}</td></tr>`).join('')}</tbody></table>`;
+    return `<table class="cap-t"><thead><tr><th>발생일</th>${showTab ? '<th>구분</th>' : ''}<th>프로젝트 · TYPE</th><th>이슈 내용</th><th>원인</th><th>세부귀책</th><th>담당자</th><th>조치 예정일</th><th>상태</th><th>최근 조치</th></tr></thead><tbody>${L.map(r => `<tr><td>${md(r.date)}</td>${showTab ? `<td>${TABN[r.tab]}</td>` : ''}<td><b>${esc(r.project)}</b><small>${esc(r.type)}</small></td><td>${esc(r.content)}${partOf(r) ? `<small>${esc(partOf(r))}</small>` : ''}</td><td>${esc(r.cause)}</td><td>${esc(r.blame)}</td><td>${esc(r.owner)}</td><td>${r.due ? md(r.due) : '미정'}</td><td><span class="pill ${ST[r.sk][1]}">${esc(r.stLabel)}</span></td><td>${esc(r.last)}</td></tr>`).join('')}</tbody></table>`;
   }
   function capHTML(t) {
     const live = r => r.open && !r.shipped;
@@ -1066,7 +1075,7 @@
     const BL = [{ s: 1, name: 'MISC-12CH PROCESS #7', type: '12CH PROCESS', ship: '2027-05-10' }, { s: 1, name: '18CH #11', type: '18CH', ship: '' }, { s: 2, name: 'YB81-007', type: '8CH-L3', ship: '2025-12-26' }, { s: 2, name: 'HH-CICEM-SH61', type: 'ROBOT', ship: '2021-09-10' }];
     const boot = () => {
       const pc = {}; db.photos.forEach(p => { pc['n:' + p.issueId] = (pc['n:' + p.issueId] || 0) + 1; pc[p.actionId || 'i:' + p.issueId] = (pc[p.actionId || 'i:' + p.issueId] || 0) + 1; });
-      return JSON.parse(JSON.stringify({ ok: true, projects: db.projects.map(p => { const r = db.refs.concat(BL).find(x => x.name === p.name) || {}; const auto = !!(r.ship && r.ship < today); return Object.assign({}, p, { type: r.type || p.type, ship: r.ship || '', shipped: p.shipMode === 'ship' || (p.shipMode !== 'active' && auto), autoShip: auto }); }),
+      return JSON.parse(JSON.stringify({ ok: true, projects: db.projects.map(p => { const r = db.refs.concat(BL).find(x => x.name === p.name) || {}; const auto = !!(r.ship && r.ship < today), op = db.issues.some(i => !i.deleted && i.project === p.name && i.status !== '완료'); return Object.assign({}, p, { type: r.type || p.type, ship: r.ship || '', shipped: p.shipMode === 'ship' || (p.shipMode !== 'active' && auto && !op), autoShip: auto }); }),
         issues: db.issues.filter(i => !i.deleted).map(i => Object.assign({}, i, { photos: pc['n:' + i.id] || 0 })), actions: db.actions.map(a => Object.assign({}, a, { photos: pc[a.id] || 0 })), refs: db.refs, lists, users: db.users.slice(), slots: { 1: 15, 2: 6, 3: 15 }, robots: { 1: 5 }, extras: db.extras || {}, statuses: ['미조치', '조치중', '완료', '보류'], keyRequired: false, syncedAt: today + ' 15:00', today, serverTime: today }));
     };
     const now = () => { const d = new Date(); return ymd(d) + ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
