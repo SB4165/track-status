@@ -581,7 +581,7 @@
       });
       h.addEventListener('dblclick', e => {
         e.stopPropagation();
-        const cv = Grid.cv || (Grid.cv = document.createElement('canvas')).getContext('2d'); cv.font = '600 13px Pretendard, "Malgun Gothic", sans-serif';
+        const cv = Grid.cv || (Grid.cv = document.createElement('canvas').getContext('2d')); cv.font = '600 13px Pretendard, "Malgun Gothic", sans-serif';
         let mx = cv.measureText(c.label).width + 40;
         list.forEach(r => { String(c.copy ? c.copy(r) : val(c, r)).split('\n').forEach(t => { mx = Math.max(mx, cv.measureText(t).width + 24); }); });
         g.w[c.k] = Math.min(640, Math.ceil(mx)); saveW(); Grid(el, o);
