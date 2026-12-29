@@ -1253,3 +1253,5 @@ button.stat:hover .k .go { opacity: 1; color: var(--accent); }
 .sq-chip[data-sq="bad"] { background: var(--danger); }
 .sq-chip[hidden] { display: none; }
 @media print { .sq-chip { display: none; } }
+/* v88: long 프로젝트 · 품명 · 품번 wrap (one multi-line cell made the whole table twice as wide) */
+.ncr-tbl td:nth-child(7), .ncr-tbl td:nth-child(8), .ncr-tbl td:nth-child(9) { white-space: pre-line; min-width: 110px; max-width: 210px; overflow-wrap: anywhere; }

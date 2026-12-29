@@ -64,3 +64,8 @@
 .bz-card.empty .exl { font-size: 12px; font-weight: 700; color: var(--accent); }
 .cap .cap-h b, .cap .cap-h span, .cap .bz-legend span, .cap .stat .k, .cap .stat .v, .cap .pill, .cap .bz-card.empty span, .cap .bz-zone, .cap .cap-sub, .cap .bz-kpi .hd, .cap .bz-kpi .wk, .cap .bz-kpi small { white-space: nowrap; }
 @media (max-width: 760px) { .bz-exb { width: 100%; } .bz-exb .btn { flex: 1; justify-content: center; } }
+/* v88: 품명 · 품번 under the issue text, ship date passed with open issues */
+.bz-card .iss .pt { color: var(--text-2); font-size: .92em; }
+.bz-card .nm small .past { display: block; font-weight: 700; white-space: nowrap; color: color-mix(in srgb, var(--hold) 80%, var(--text)); }
+.bzt td.tw small { margin-top: 2px; font-weight: 500; }
+#mBody textarea[rows="1"] { min-height: 38px; resize: none; }

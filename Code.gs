@@ -1247,22 +1247,30 @@ function readNcrTab_(sh, yr) {
 // ---------- pairing saved rows with sheet rows ----------
 // The sheet's NO. is a row-number formula: adding or deleting a row shifts every later number. Rows are therefore paired by content
 // (keys, strictest first; the same number wins between equal rows), and by number only when `same` says it is the same row with corrected text.
-function matchRows_(db, src, noOf, keys, same) {
+// Hidden rows (gone / deleted) come after the rows on screen, so an old copy never takes the place of a row someone checked.
+// part (optional): row -> 품명+품번. Rows with the same text but another part are different rows unless their number is the same too.
+function matchRows_(db, src, noOf, keys, same, part) {
   const hit = src.map(() => null), used = {};
   const take = (j, i) => { hit[j] = db[i]; used[i] = true; };
+  const off = d => !!(d.gone || d.deleted);
+  const sameNo = (d, s) => !!s.no && noOf(d) === s.no, alike = (d, s) => !part || !part(d) || !part(s) || part(d) === part(s);
   keys.forEach(key => {
     const by = {};
     db.forEach((d, i) => { const k = used[i] ? '' : key(d); if (k) (by[k] = by[k] || []).push(i); });
     const sk = src.map((s, j) => (hit[j] ? '' : key(s)));
-    src.forEach((s, j) => { const l = sk[j] && by[sk[j]]; if (!l) return; const i = l.filter(x => !used[x] && noOf(db[x]) === s.no)[0]; if (i !== undefined) take(j, i); });
-    src.forEach((s, j) => { const l = !hit[j] && sk[j] && by[sk[j]]; if (!l) return; const i = l.filter(x => !used[x])[0]; if (i !== undefined) take(j, i); });
+    [false, true].forEach(h => [sameNo, alike].forEach(fit => src.forEach((s, j) => {
+      const l = !hit[j] && sk[j] && by[sk[j]]; if (!l) return;
+      const i = l.filter(x => !used[x] && off(db[x]) === h && fit(db[x], s))[0]; if (i !== undefined) take(j, i);
+    })));
   });
   const no = {};
   db.forEach((d, i) => { if (!used[i]) (no[noOf(d)] = no[noOf(d)] || []).push(i); });
-  src.forEach((s, j) => { if (hit[j] || !no[s.no]) return; const i = no[s.no].filter(x => !used[x] && same(db[x], s))[0]; if (i !== undefined) take(j, i); });
+  src.forEach((s, j) => { if (hit[j] || !s.no || !no[s.no]) return; const i = no[s.no].filter(x => !used[x] && same(db[x], s))[0]; if (i !== undefined) take(j, i); });
   return { hit: hit, left: db.filter((_, i) => !used[i]) };
 }
-const rowKey_ = (fs, need) => (o => (need && !ncrNorm_(o[need]) ? '' : fs.map(f => ncrNorm_(o[f])).join('|')));
+// month and day only: the same date reads '12/29', '2026.12.29' or '2026. 1. 5' depending on the cell format
+const dayKey_ = (v) => { const p = String(v || '').match(/\d+/g) || [], i = p.length > 2 && p[2].length < 4 ? 1 : 0; return p.length < 2 ? ncrNorm_(v) : ('0' + p[i]).slice(-2) + ('0' + p[i + 1]).slice(-2); };
+const rowKey_ = (fs, need) => (o => (need && !ncrNorm_(o[need]) ? '' : fs.map(f => (f === 'date' ? dayKey_ : ncrNorm_)(o[f])).join('|')));
 const noYear_ = (no) => { const m = String(no).match(/^(20\d{2})-/); return m ? Number(m[1]) : 2026; };
 // rows that left the sheet are hidden, never deleted; a sudden large drop (sheet being edited, new year's list) hides nothing
 const goneOk_ = (gone, live) => gone <= 30 || gone <= live * 0.25;
@@ -1285,7 +1293,7 @@ function syncNcr_(b) {
     rowKey_(['date', 'project', 'item', 'partNo', 'qty', 'vendor', 'defect', 'finder', 'content']),
     rowKey_(['date', 'project', 'item', 'partNo', 'defect', 'content'], 'content'),
     rowKey_(['date', 'project', 'content'], 'content'),
-  ].map(inYear), (d, s) => ncrNorm_(d.project) === ncrNorm_(s.project) && (d.content && ncrNorm_(d.content) === ncrNorm_(s.content) || d.date === s.date && ncrNorm_(d.item + d.partNo) === ncrNorm_(s.item + s.partNo)));
+  ].map(inYear), (d, s) => ncrNorm_(d.project) === ncrNorm_(s.project) && (d.content && ncrNorm_(d.content) === ncrNorm_(s.content) || dayKey_(d.date) === dayKey_(s.date) && ncrNorm_(d.item + d.partNo) === ncrNorm_(s.item + s.partNo)));
   const n = { added: 0, filled: 0, done: 0, moved: 0, hidden: 0 }, add = [], dirty = {};
   const base = 'N' + Date.now().toString(36); let seq = 0;
   const newId = () => base + (seq++).toString(36);

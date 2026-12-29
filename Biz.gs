@@ -5,6 +5,7 @@
  * Projects: every BACKLOG project (SYSTEM + SYSTEM편성대기 + HISTORY) or a typed name; rows whose 사업장 contains 성남 are listed first.
  * Issues: synced one-way for projects placed in 1·2·3공장 from 수입/공정 부적합 + 품질검수(제조) 부적합 (one tab for all years since 2026)
  *   (rows whose 조치사항 is 자체처리 / 정상진행 are skipped); 수입검사 issues are typed on the site.
+ * Shipped: ship date passed AND no open issue left (or 수동 출하); equipment with open issues stays on the board.
  */
 const BIZ_SITE_TEXT = '성남';
 const BIZ_SKIP_ACTIONS = ['자체처리', '정상진행'];
@@ -21,7 +22,7 @@ const bizSlotName_ = (plant, s) => (Number(s) > BIZ_EX ? BIZ_SLOTS[plant] + Numb
 const BIZ_PHOTO_MAX = 3 * 1024 * 1024;
 const BIZ_SHEETS = {
   BizProjects: ['id', 'name', 'type', 'plant', 'slot', 'shipMode', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'],
-  BizIssues: ['id', 'src', 'srcNo', 'tab', 'date', 'project', 'type', 'content', 'cause', 'blame', 'owner', 'srcAction', 'due', 'doneAt', 'status', 'deleted', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy', 'srcOwner'], // deleted: user / auto (자체처리·정상진행) / gone (left the sheet); srcOwner: 담당자 in the sheet at the last sync
+  BizIssues: ['id', 'src', 'srcNo', 'tab', 'date', 'project', 'type', 'content', 'cause', 'blame', 'owner', 'srcAction', 'due', 'doneAt', 'status', 'deleted', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy', 'srcOwner', 'item', 'partNo'], // deleted: user / auto (자체처리·정상진행) / gone (left the sheet); srcOwner: 담당자 in the sheet at the last sync; item / partNo: 품명 / 품번
   BizActions: ['id', 'issueId', 'at', 'by', 'text', 'status'],
   BizPhotos: ['id', 'issueId', 'actionId', 'fileId', 'name', 'size', 'thumb', 'at', 'by'],
   BizHistory: ['at', 'by', 'action', 'detail'],
@@ -53,10 +54,10 @@ let BIZ_HEAD_OK_ = false;
 function bizSheet_(name) {
   const ss = bizDb_();
   let sh = ss.getSheetByName(name);
-  if (sh && name === 'BizIssues' && !BIZ_HEAD_OK_) { // before v85: no srcOwner column
+  if (sh && name === 'BizIssues' && !BIZ_HEAD_OK_) { // before v85: no srcOwner column, before v88: no item / partNo columns
     const h = BIZ_SHEETS.BizIssues; BIZ_HEAD_OK_ = true;
     if (sh.getMaxColumns() < h.length) sh.insertColumnsAfter(sh.getMaxColumns(), h.length - sh.getMaxColumns());
-    if (String(sh.getRange(1, h.length).getValue()) !== 'srcOwner') sh.getRange(1, h.length).setValue('srcOwner').setFontWeight('bold');
+    if (String(sh.getRange(1, h.length).getValue()) !== h[h.length - 1]) sh.getRange(1, 1, 1, h.length).setValues([h]).setFontWeight('bold');
   }
   if (!sh) {
     sh = ss.insertSheet(name);
@@ -290,14 +291,16 @@ function bizBoot_() {
   const refs = bizRefRows_(false);
   const refMap = {}; refs.concat(backlog_(false, true)).forEach(r => { if (!refMap[r.name]) refMap[r.name] = r; });
   const today = bizToday_();
+  const list = bizRead_('BizIssues').filter(i => !i.deleted);
+  const open = {}; list.forEach(i => { if (i.status !== '완료') open[i.project] = 1; }); // projects with an open issue (수입검사 included)
   const projects = bizRead_('BizProjects').filter(p => p.plant).map(p => {
     const ref = refMap[p.name] || {};
     const autoShip = !!(ref.ship && ref.ship < today);
-    return { id: p.id, name: p.name, type: ref.type || p.type, ship: ref.ship || '', plant: p.plant, slot: p.slot ? Number(p.slot) : null, shipMode: p.shipMode, shipped: p.shipMode === 'ship' || (p.shipMode !== 'active' && autoShip), autoShip: autoShip };
+    return { id: p.id, name: p.name, type: ref.type || p.type, ship: ref.ship || '', plant: p.plant, slot: p.slot ? Number(p.slot) : null, shipMode: p.shipMode, shipped: p.shipMode === 'ship' || (p.shipMode !== 'active' && autoShip && !open[p.name]), autoShip: autoShip };
   });
   const photos = {}; const psh = bizSheet_('BizPhotos'); // counts only (thumb column is large: not read here)
   if (psh.getLastRow() > 1) psh.getRange(2, 2, psh.getLastRow() - 1, 2).getValues().forEach(r => { const iid = String(r[0]), aid = String(r[1]); if (!iid) return; const key = aid || ('i:' + iid); photos[key] = (photos[key] || 0) + 1; photos['n:' + iid] = (photos['n:' + iid] || 0) + 1; });
-  const issues = bizRead_('BizIssues').filter(i => !i.deleted).map(i => { delete i._row; delete i.deleted; delete i.srcOwner; i.photos = photos['n:' + i.id] || 0; return i; });
+  const issues = list.map(i => { delete i._row; delete i.deleted; delete i.srcOwner; i.photos = photos['n:' + i.id] || 0; return i; });
   const live = {}; issues.forEach(i => { live[i.id] = 1; });
   const actions = bizRead_('BizActions').filter(a => live[a.issueId]).map(a => { delete a._row; a.photos = photos[a.id] || 0; return a; });
   const users = bizUsers_();
@@ -457,7 +460,7 @@ function bizDeleteIssue_(b) {
   if (!cur) throw new Error('이슈를 찾을 수 없습니다.');
   cur.deleted = 'user'; cur.updatedAt = now_(); cur.updatedBy = b.user || ''; // kept (hidden) so the next sync does not bring it back
   bizSetRow_('BizIssues', cur._row, cur);
-  bizHist_(b.user, 'delete', cur.project + ' · ' + cur.content.slice(0, 40) + (cur.src !== 'manual' ? ' (연동 ' + cur.src + ' NO.' + cur.srcNo + ' 숨김)' : ''));
+  bizHist_(b.user, 'delete', cur.project + ' · ' + cur.content.slice(0, 40) + (cur.src !== 'manual' ? ' (연동 ' + cur.src + (cur.srcNo ? ' NO.' + cur.srcNo : '') + ' 숨김)' : ''));
   return {};
 }
 function bizAddAction_(b) {
@@ -545,17 +548,19 @@ function bizReadSrc_(sh, year, src) {
   const col = {
     no: find('NO.', '') >= 0 ? find('NO.', '') : find('NO', ''), date: find('', '발생일'), project: find('', '발주프로젝트'), type: find('TYPE', 'TYPE'),
     cause: find('', '불량(대분류)'), blame: find('', '귀책'), owner: find('담당자', ''), content: find('', '불량내용'), action: find('조치사항', '조치사항'),
+    item: find('품명', '품명'), partNo: find('', '품번'),
   };
   const n = last - (hr + 1); if (n < 1) return [];
-  const data = {}; // only the 9 needed columns are read (much faster than the whole sheet)
+  const data = {}; // only the needed columns are read (much faster than the whole sheet)
   Object.keys(col).forEach(k => { data[k] = col[k] >= 0 ? sh.getRange(hr + 2, col[k] + 1, n, 1).getDisplayValues() : null; });
   const out = [];
   for (let i = 0; i < n; i++) {
     const g = k => (data[k] ? String(data[k][i][0] || '').trim() : '');
-    const o = { no: g('no'), project: g('project') };
-    if (!o.no || !o.project) continue;
-    o.no = yearNo_(year, o.no); // NO. restarts at 1 every year (2027 on: 'YYYY-NO')
-    o.date = bizDate_(g('date'), year); o.type = g('type'); o.cause = g('cause'); o.blame = g('blame'); o.owner = g('owner'); o.content = g('content'); o.action = g('action');
+    const o = { no: g('no'), project: g('project'), content: g('content'), year: year };
+    if (!o.project || (!o.no && !o.content)) continue; // a row typed without the NO. formula is read too (rows are paired by content)
+    if (o.no) o.no = yearNo_(year, o.no); // NO. restarts at 1 every year (2027 on: 'YYYY-NO')
+    o.date = bizDate_(g('date'), year); o.type = g('type'); o.cause = g('cause'); o.blame = g('blame'); o.owner = g('owner'); o.action = g('action');
+    o.item = g('item').replace(/\s*\n\s*/g, ' '); o.partNo = g('partNo').replace(/\s*\n\s*/g, ' ');
     out.push(o);
   }
   return out;
@@ -569,21 +574,23 @@ function bizSync_(b) {
   const all = bizRead_('BizIssues').filter(i => i.src !== 'manual');
   const touched = {}; bizRead_('BizActions').forEach(a => { if (a.by !== '자동 연동') touched[a.issueId] = 1; });
   const t = now_(); const add = [], acts = [], upd = {}; let changed = 0, hidden = 0;
-  const F = ['date', 'project', 'type', 'content', 'cause', 'blame', 'srcAction'];
+  const F = ['date', 'project', 'type', 'content', 'cause', 'blame', 'srcAction', 'item', 'partNo'];
+  const part = o => bizNorm_(o.item + o.partNo), key1 = rowKey_(['date', 'project', 'item', 'partNo', 'content', 'cause', 'blame']); // the same text on several parts = several issues
   BIZ_SRC.forEach(src => {
     const rows = data[src.key], db = all.filter(i => i.src === src.key).sort((x, y) => (x.deleted ? 1 : 0) - (y.deleted ? 1 : 0) || x._row - y._row);
     const m = matchRows_(db, rows, d => d.srcNo, [
-      rowKey_(['date', 'project', 'type', 'content', 'cause', 'blame']), rowKey_(['date', 'project', 'content'], 'content'),
-    ], (d, o) => bizNorm_(d.project) === bizNorm_(o.project) && (d.content && bizNorm_(d.content) === bizNorm_(o.content) || d.date === o.date && bizNorm_(d.cause + d.blame) === bizNorm_(o.cause + o.blame)));
+      o => (part(o) ? key1(o) : ''), rowKey_(['date', 'project', 'type', 'content', 'cause', 'blame']), rowKey_(['date', 'project', 'content'], 'content'),
+    ], (d, o) => bizNorm_(d.project) === bizNorm_(o.project) && (d.content && bizNorm_(d.content) === bizNorm_(o.content) || dayKey_(d.date) === dayKey_(o.date) && (part(d) && part(o) ? part(d) === part(o) : bizNorm_(d.cause + d.blame) === bizNorm_(o.cause + o.blame))), part);
     rows.forEach((o, k) => {
       const p = placed[bizNorm_(o.project)], ex = m.hit[k];
       const skip = BIZ_SKIP_ACTIONS.indexOf(o.action.replace(/\s+/g, '')) >= 0;
       if (ex) {
         let ch = false;
         if (ex.srcNo !== o.no) { ex.srcNo = o.no; ch = true; }
+        if (!part(ex) && part(o)) { ex.item = o.item; ex.partNo = o.partNo; ch = true; } // rows saved before v88: filled in once, not counted as a change
         if (ex.deleted === 'user') { if (ch) upd[ex._row] = ex; return; }
         if (skip) { if (!ex.deleted) { ex.deleted = 'auto'; ex.updatedAt = t; ch = true; hidden++; } if (ch) upd[ex._row] = ex; return; }
-        const nv = { date: o.date, project: o.project, type: o.type, content: o.content, cause: o.cause, blame: o.blame, srcAction: o.action };
+        const nv = { date: o.date, project: o.project, type: o.type, content: o.content, cause: o.cause, blame: o.blame, srcAction: o.action, item: o.item, partNo: o.partNo };
         // 담당자: the sheet's name is taken only when it changed in the sheet; a name entered on the site is not put back every hour
         let own = false;
         if (o.owner !== ex.srcOwner) { own = ex.srcOwner !== '' || !ex.owner || !ex.updatedBy; if (own && ex.owner !== o.owner) ex.owner = o.owner; else own = false; ex.srcOwner = o.owner; ch = true; }
@@ -594,11 +601,11 @@ function bizSync_(b) {
       if (!p || skip) return;
       const id = bizId_('BI') + add.length;
       add.push(BIZ_SHEETS.BizIssues.map(k2 => ({ id: id, src: src.key, srcNo: o.no, tab: p.plant, date: o.date, project: o.project, type: o.type, content: o.content, cause: o.cause, blame: o.blame, owner: o.owner,
-        srcAction: o.action, due: '', doneAt: '', status: '미조치', deleted: '', createdAt: t, createdBy: 'auto', updatedAt: '', updatedBy: '', srcOwner: o.owner })[k2]));
-      acts.push([bizId_('BA') + acts.length, id, t, '자동 연동', src.label + ' 부적합 관리대장 NO.' + o.no + ' 등록' + (o.action ? ' (조치사항: ' + o.action + ')' : ''), '미조치']);
+        srcAction: o.action, due: '', doneAt: '', status: '미조치', deleted: '', createdAt: t, createdBy: 'auto', updatedAt: '', updatedBy: '', srcOwner: o.owner, item: o.item, partNo: o.partNo })[k2]));
+      acts.push([bizId_('BA') + acts.length, id, t, '자동 연동', src.label + ' 부적합 관리대장 ' + (o.no ? 'NO.' + o.no : '(NO. 없음)') + ' 등록' + (o.action ? ' (조치사항: ' + o.action + ')' : ''), '미조치']);
     });
     // rows deleted from the sheet are hidden; an issue someone worked on (action, status, due date) always stays
-    const ys = {}; rows.forEach(o => { ys[noYear_(o.no)] = 1; });
+    const ys = {}; rows.forEach(o => { ys[o.year] = 1; });
     const gone = m.left.filter(d => !d.deleted && ys[noYear_(d.srcNo)] && d.status === '미조치' && !d.due && !touched[d.id]);
     if (!only && goneOk_(gone.length, db.filter(d => !d.deleted).length)) gone.forEach(d => { d.deleted = 'gone'; d.updatedAt = t; upd[d._row] = d; hidden++; });
   });
