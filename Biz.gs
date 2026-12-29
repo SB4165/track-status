@@ -13,7 +13,11 @@ const BIZ_TABS = { '1': '1공장', '2': '2공장', '3': '3공장', in: '수입�
 const BIZ_SLOTS = { '1': 15, '2': 6, '3': 15 };
 const BIZ_ROBOT = { '1': 5 }; // 로봇 배치존: numbered after the equipment slots (1공장 16-20 = 로봇 1-5)
 const bizSlotMax_ = (plant) => (BIZ_SLOTS[plant] || 0) + (BIZ_ROBOT[plant] || 0);
-const bizSlotName_ = (plant, s) => (Number(s) > BIZ_SLOTS[plant] ? '로봇 ' + (s - BIZ_SLOTS[plant]) + '번' : s + '번');
+// slots added on the site (칸 추가): stored as 101, 102 … (base and robot numbers never move), shown after the base slots; count per plant in Script Property BIZ_EXTRA_SLOTS
+const BIZ_EX = 100, BIZ_EX_MAX = 15;
+function bizExtra_() { try { return JSON.parse(PropertiesService.getScriptProperties().getProperty('BIZ_EXTRA_SLOTS') || '{}') || {}; } catch (_) { return {}; } }
+const bizSlotOk_ = (plant, s) => s >= 1 && s % 1 === 0 && (s <= bizSlotMax_(plant) || (s > BIZ_EX && s <= BIZ_EX + (bizExtra_()[plant] || 0)));
+const bizSlotName_ = (plant, s) => (Number(s) > BIZ_EX ? BIZ_SLOTS[plant] + Number(s) - BIZ_EX + '번' : Number(s) > BIZ_SLOTS[plant] ? '로봇 ' + (s - BIZ_SLOTS[plant]) + '번' : s + '번');
 const BIZ_PHOTO_MAX = 3 * 1024 * 1024;
 const BIZ_SHEETS = {
   BizProjects: ['id', 'name', 'type', 'plant', 'slot', 'shipMode', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'],
@@ -246,6 +250,8 @@ function bizAct_(b) {
     case 'unassign': r = bizUnassign_(b); break;
     case 'setShip': r = bizSetShip_(b); break;
     case 'moveSlot': r = bizMoveSlot_(b); break;
+    case 'addSlot': r = bizAddSlot_(b); break;
+    case 'delSlot': r = bizDelSlot_(b); break;
     case 'saveIssue': r = bizSaveIssue_(b); break;
     case 'deleteIssue': r = bizDeleteIssue_(b); break;
     case 'addAction': r = bizAddAction_(b); break;
@@ -297,7 +303,7 @@ function bizBoot_() {
   const users = bizUsers_();
   let lists = { causes: [], blames: {} }; try { lists = bizLists_(false); } catch (_) { /* optional */ }
   const props = PropertiesService.getScriptProperties();
-  return { projects: projects, issues: issues, actions: actions, refs: refs, lists: lists, users: users, slots: BIZ_SLOTS, robots: BIZ_ROBOT, statuses: BIZ_STATUSES,
+  return { projects: projects, issues: issues, actions: actions, refs: refs, lists: lists, users: users, slots: BIZ_SLOTS, robots: BIZ_ROBOT, extras: bizExtra_(), statuses: BIZ_STATUSES,
     keyRequired: !!props.getProperty('WRITE_KEY'), syncedAt: props.getProperty('BIZ_SYNCED_AT') || '', today: today, serverTime: now_() };
 }
 
@@ -311,8 +317,9 @@ function bizAssign_(b) {
   let slot = '';
   if (BIZ_SLOTS[plant]) {
     slot = Number(b.slot) || 0;
-    if (!slot) { const used = {}; all.forEach(p => { if (p.plant === plant && p.slot) used[p.slot] = 1; }); for (let s = 1; s <= BIZ_SLOTS[plant]; s++) if (!used[s]) { slot = s; break; } }
-    if (!slot || slot > bizSlotMax_(plant)) throw new Error(BIZ_TABS[plant] + '에 빈 칸이 없습니다.');
+    if (!slot) { const used = {}; all.forEach(p => { if (p.plant === plant && p.slot) used[p.slot] = 1; }); for (let s = 1; s <= BIZ_SLOTS[plant]; s++) if (!used[s]) { slot = s; break; } for (let s = 1, n = bizExtra_()[plant] || 0; !slot && s <= n; s++) if (!used[BIZ_EX + s]) slot = BIZ_EX + s; }
+    if (!slot) throw new Error(BIZ_TABS[plant] + '에 빈 칸이 없습니다.');
+    if (!bizSlotOk_(plant, slot)) throw new Error(BIZ_TABS[plant] + ' ' + bizSlotName_(plant, slot) + ' 칸이 없습니다. 새로고침 후 다시 배치해 주세요.');
     const occ = all.filter(p => p.plant === plant && Number(p.slot) === slot && p.name !== name)[0];
     if (occ) { if (!b.force || (b.occ !== undefined && b.occ !== occ.id)) throw new Error(BIZ_TABS[plant] + ' ' + bizSlotName_(plant, slot) + '에 이미 "' + occ.name + '"이(가) 있습니다.'); occ.plant = ''; occ.slot = ''; occ.updatedAt = now_(); occ.updatedBy = b.user || ''; bizSetRow_('BizProjects', occ._row, occ); }
   }
@@ -359,12 +366,36 @@ function bizMoveSlot_(b) {
   const all = bizRead_('BizProjects');
   const p = all.filter(x => x.id === String(b.id))[0];
   if (!p || !BIZ_SLOTS[p.plant]) throw new Error('프로젝트를 찾을 수 없습니다.');
-  const to = Number(b.slot); if (!to || to > bizSlotMax_(p.plant)) throw new Error('칸 번호가 올바르지 않습니다.');
+  const to = Number(b.slot); if (!bizSlotOk_(p.plant, to)) throw new Error('칸 번호가 올바르지 않습니다.');
   const occ = all.filter(x => x.plant === p.plant && Number(x.slot) === to && x.id !== p.id)[0];
   if (occ) { occ.slot = p.slot; bizSetRow_('BizProjects', occ._row, occ); }
   p.slot = to; p.updatedAt = now_(); p.updatedBy = b.user || '';
   bizSetRow_('BizProjects', p._row, p);
   bizHist_(b.user, 'move', p.name + ' → ' + BIZ_TABS[p.plant] + ' ' + bizSlotName_(p.plant, to) + (occ ? ' (' + occ.name + '와 교체)' : ''));
+  return {};
+}
+// b.slot = the number the page wants to exist / to be gone, so a repeated or simultaneous request changes nothing twice
+function bizAddSlot_(b) {
+  const t = String(b.plant || ''), k = Number(b.slot) - BIZ_EX, ex = bizExtra_(), n = ex[t] || 0;
+  if (!BIZ_SLOTS[t]) throw new Error('공장을 선택하세요.');
+  if (!(k >= 1 && k % 1 === 0)) throw new Error('칸 번호가 올바르지 않습니다.');
+  if (k > BIZ_EX_MAX) throw new Error('칸은 공장별로 ' + BIZ_EX_MAX + '칸까지 추가할 수 있습니다.');
+  if (k <= n) return {}; // already added on another PC
+  if (k > n + 1) throw new Error('그 사이 칸 수가 바뀌었습니다. 확인 후 다시 추가해 주세요.');
+  ex[t] = k; PropertiesService.getScriptProperties().setProperty('BIZ_EXTRA_SLOTS', JSON.stringify(ex));
+  bizHist_(b.user, 'addSlot', BIZ_TABS[t] + ' ' + bizSlotName_(t, BIZ_EX + k) + ' 칸 추가');
+  return {};
+}
+function bizDelSlot_(b) {
+  const t = String(b.plant || ''), k = Number(b.slot) - BIZ_EX, ex = bizExtra_(), n = ex[t] || 0;
+  if (!BIZ_SLOTS[t]) throw new Error('공장을 선택하세요.');
+  if (!(k >= 1 && k % 1 === 0)) throw new Error('기본 칸은 삭제할 수 없습니다.');
+  if (k > n) return {}; // already deleted on another PC
+  if (k < n) throw new Error('그 사이 칸 수가 바뀌었습니다. 확인 후 다시 삭제해 주세요.');
+  const p = bizRead_('BizProjects').filter(x => x.plant === t && Number(x.slot) === BIZ_EX + k)[0];
+  if (p) throw new Error(BIZ_TABS[t] + ' ' + bizSlotName_(t, BIZ_EX + k) + ' 칸에 "' + p.name + '"이(가) 있습니다. 먼저 옮기거나 배치를 해제해 주세요.');
+  ex[t] = k - 1; PropertiesService.getScriptProperties().setProperty('BIZ_EXTRA_SLOTS', JSON.stringify(ex));
+  bizHist_(b.user, 'delSlot', BIZ_TABS[t] + ' ' + bizSlotName_(t, BIZ_EX + k) + ' 칸 삭제');
   return {};
 }
 function bizSetShip_(b) {
