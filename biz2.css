@@ -52,3 +52,9 @@
 .as-m { margin: 8px 0 0; } #asL ~ .bz-row { margin-top: 12px; }
 .as-man { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; padding: 12px; border: 1px solid var(--accent); border-radius: 10px; }
 .as-man[hidden] { display: none; } .as-man > span { font-weight: 700; overflow-wrap: anywhere; } .as-man .bz-in { flex: 1 1 140px; min-width: 0; } .as-man p { flex-basis: 100%; margin: 0; }
+/* drag a card to another slot / plant tab (mouse only) */
+.bz-card[draggable] { cursor: grab; } .bz-card.dragging { opacity: .45; }
+.bz-drag #bzView [data-at]:not(.dragging) { outline: 2px dashed color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 2px; }
+.bz-drag #bzView [data-at].drop-on { outline: 3px solid var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--surface)); }
+.bz-drag #bzView [data-at] * { pointer-events: none; }
+#bzTabs .drop-to { outline: 2px dashed var(--accent); outline-offset: -2px; } #bzTabs .drop-to.drop-on { outline: 3px solid var(--accent); background: color-mix(in srgb, var(--accent) 18%, var(--surface)); }
