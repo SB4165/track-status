@@ -1155,7 +1155,7 @@
         </div>
         <div class="hint" style="margin-top:6px">자동 초안은 공정 기록이 바뀔 때마다 새로 작성됩니다. 내용을 고쳐 저장하면 '직접 작성'으로 고정됩니다.</div>
       </div>
-      <div class="section-t">전체 공정 <span class="hint">공정을 눌러 상세 입력</span></div>
+      <div class="section-t">전체 공정 <span class="hint">공정을 눌러 상세 입력 · [완료]를 누르면 저장되고 다음 공정이 열립니다</span></div>
       <div class="steps">${steps}</div>
       <div class="foot-actions">
         <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -1197,7 +1197,7 @@
         <div class="hint" style="margin-top:6px">배치는 품질 대시보드와 공유됩니다 (패킹 칸은 품질에서만 배치). 요약 자동 초안은 제조 공정 기록으로 작성됩니다.</div>
       </div>
       ${ncrBoxHTML(p)}
-      <div class="section-t">제조 공정 <span class="hint">공정을 눌러 상세 입력</span></div>
+      <div class="section-t">제조 공정 <span class="hint">공정을 눌러 상세 입력 · [완료]를 누르면 저장되고 다음 공정이 열립니다</span></div>
       <div class="steps">${steps}</div>`, 'mfg' + p.id, !!typed);
     formPut(p, 'mfg', typed, same);
     if (!keepScroll) openModal(false);
@@ -2065,7 +2065,25 @@
     render();
     toast(`저장되었습니다 (${jobs.length}건)`);
   }
-  function saveStep(pid, no, x, mfg, msg) {
+  // one step ([저장] or the 완료 button). Newly completed -> the next unfinished step opens
+  let nextAt = 0;
+  function saveOne(no) {
+    const mfg = state.openTrack === 'mfg', sc = mfg ? 'mfg' : '', pid = state.openProjectId;
+    if (needKey(sc)) { askKey(sc).then(ok => { if (ok && state.openProjectId === pid) saveOne(no); }); return; }
+    const p = findProject(pid); if (!p) return;
+    const x = formStep(no), mi = !mfg && isMeasure(no) ? measChanges(p, no) : [];
+    const nx = x.f.status === '완료' && x.prev.status !== '완료' ? ((mfg ? p.mfg : p.steps) || []).find(s => Number(s.stepNo) > no && s.status !== '완료' && s.status !== '생략') : null;
+    mutate.hold = !!mi.length; saveStep(pid, no, x, mfg, nx ? `저장되었습니다 · 다음 공정 ${nx.stepNo}. ${nx.stepName}` : '저장되었습니다', nx ? () => showStep(Number(nx.stepNo)) : null); mutate.hold = false;
+    if (mi.length) saveMeas(pid, mi, null);
+  }
+  function showStep(no) {
+    const body = $('#mBody'), el = body.querySelector(`.st[data-step="${no}"]`); if (!el) return;
+    $$('#mBody .st.open').forEach(x => x.classList.remove('open')); el.classList.add('open');
+    state.openStep = no; nextAt = Date.now();
+    const b = body.getBoundingClientRect(), r = el.getBoundingClientRect();
+    if (r.top < b.top || r.bottom > b.bottom) body.scrollTop += r.top - b.top - 8;
+  }
+  function saveStep(pid, no, x, mfg, msg, after) {
     const f = x.f; const blank = !String(f.owner || '').trim(), auto = blank && !String((x.prev || {}).owner || '').trim(); if (blank) f.owner = getUser(); // 담당자 비어 있으면 작성자 (지운 경우에도 화면과 서버가 같도록 저장)
     if (!f.status) f.status = '대기';
     formSaved(ofStep(no));
@@ -2073,7 +2091,7 @@
       const p = byId(d, pid); if (!p) return;
       const s = ((mfg ? p.mfg : p.steps) || []).find(y => Number(y.stepNo) === no); if (!s) return;
       Object.assign(s, f, { updatedAt: nowStr(), updatedBy: user }); p.updatedAt = nowStr();
-    });
+    }, after);
   }
 
   // textareas grow with their text (CSS field-sizing where supported; JS fallback for older browsers)
@@ -2107,6 +2125,7 @@
       }
     }
     const t = e.target;
+    if (Date.now() - nextAt < 400 && t.closest('.steps')) return; // second click of a double-click must not land on the step that just opened
     const tog = t.closest('[data-toggle]');
     if (tog) {
       const n = Number(tog.dataset.toggle); const el = tog.closest('.st'); const open = !el.classList.contains('open');
@@ -2121,14 +2140,12 @@
       if (segBtn.dataset.v !== '대기' && !sd.value) sd.value = today();
       if (segBtn.dataset.v === '완료' && !ed.value) ed.value = today();
       const ow = el.querySelector('[name=owner]'); if (ow && !ow.value.trim() && segBtn.dataset.v !== '대기' && LS.get('track.user')) ow.value = LS.get('track.user');
+      if (segBtn.dataset.v === '완료' && formStep(Number(el.dataset.step)).prev.status !== '완료') saveOne(Number(el.dataset.step)); // 완료 = saved at once
       return;
     }
     const save = t.closest('[data-save]');
     if (save) {
-      const no = Number(save.dataset.save), mfg = state.openTrack === 'mfg', pid = state.openProjectId;
-      const x = formStep(no), mi = !mfg && isMeasure(no) ? measChanges(findProject(pid), no) : [];
-      mutate.hold = !!mi.length; saveStep(pid, no, x, mfg, '저장되었습니다'); mutate.hold = false;
-      if (mi.length) saveMeas(pid, mi, null);
+      saveOne(Number(save.dataset.save));
       return;
     }
     const gb = t.closest('[data-graph]');
