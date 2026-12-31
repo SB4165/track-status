@@ -1,5 +1,5 @@
 // FAT 테스트 > 진동 — 진동 측정 CSV(보통 20개)를 브라우저에서 한 번에 읽어 파일별 MIN-MAX(P-P)를 계산 (CSV는 전송하지 않음)
-// CSV: '#-OVER…' 머리/구분 줄 + 값(mm) 1열. 절댓값 ABN_LIMIT 이상은 센서 범위 초과로 보고 제외.
+// CSV: '#-OVER…' 머리/구분 줄 + 값(mm) 1열. 절댓값 ABN_LIMIT 이상은 센서 범위 초과로 보고 제외하고, 진동 구간의 MAX − MIN을 구함.
 // 핸드(X1/X2) × 방향(LONG 또는 LEFT / SHORT 또는 RIGHT) 4칸마다 MIN-MAX가 가장 큰 파일의 값을 저장 (app.js VibTab.upload)
 (function (root) {
   'use strict';
@@ -18,18 +18,34 @@
     const pm = base.match(/^(.*?)[_\s-]*X[12](?:[^0-9]|$)/i);
     return { base, kind, side, hand: hm ? 'X' + hm[1] : '', no: nm ? nm[1] : '', prefix: pm ? pm[1] : '' };
   }
+  // 진동 구간만 계산 (v90, PC 계산기 1.2 Core.cs 와 같은 규칙 — 한쪽을 고치면 다른 쪽도 맞출 것)
+  // 1) '#' 줄과 ABN_LIMIT 이상 값에서 끊어 가장 길게 이어진 값만 사용
+  // 2) 중심선 = 중앙값. 중심선을 처음 지나는 점 ~ 마지막으로 지나는 점 = 진동 구간 (센서 진입·이탈 제외)
+  // 3) 구간을 믿을 수 없으면 값을 내지 않고 check 에 이유를 남김
+  const MIN_RUN = 0.9, MAX_HEAD = 0.05, MAX_TAIL = 0.2, MIN_CROSS = 4;
   function calcText(text) {
-    let n = 0, excl = 0, min = Infinity, max = -Infinity;
+    const v = [], ln = []; let total = 0, from = 0, bs = 0, bn = 0;
+    const cut = () => { if (v.length - from > bn) { bs = from; bn = v.length - from; } from = v.length; };
+    const none = (check) => ({ n: 0, excl: total, min: null, max: null, pp: null, range: '', check });
     const lines = String(text || '').split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
-      const l = lines[i]; if (!l || l.charCodeAt(0) === 35) continue; // '#'
-      const c = l.lastIndexOf(','); const t = (c >= 0 ? l.slice(c + 1) : l).trim(); if (!t) continue;
-      const v = Number(t); if (!isFinite(v)) continue;
-      if (Math.abs(v) >= ABN_LIMIT) { excl++; continue; }
-      n++; if (v < min) min = v; if (v > max) max = v;
+      const l = lines[i]; if (!l) continue;
+      if (l.charCodeAt(0) === 35) { cut(); continue; } // '#'
+      const t = l.slice(l.lastIndexOf(',') + 1).trim(); if (!t) continue;
+      const x = Number(t); if (!isFinite(x)) { cut(); continue; }
+      total++; if (Math.abs(x) >= ABN_LIMIT) { cut(); continue; }
+      v.push(x); ln.push(i + 1);
     }
-    if (!n) return { n: 0, excl, min: null, max: null, pp: null };
-    return { n, excl, min, max, pp: Math.round((max - min) * 1e6) / 1e6 };
+    cut(); if (!v.length) return none('');
+    if (bn < v.length * MIN_RUN) return none('측정값이 중간에 끊김');
+    const a = v.slice(bs, bs + bn), o = Float64Array.from(a).sort(), mid = (o[(bn - 1) >> 1] + o[bn >> 1]) / 2;
+    let first = -1, last = -1, cross = 0, side = 0;
+    for (let i = 0; i < bn; i++) { const s = Math.sign(a[i] - mid); if (!s) continue; if (side && s !== side) { cross++; if (first < 0) first = i; last = i - 1; } side = s; }
+    if (cross < MIN_CROSS) return none('진동 구간을 찾지 못함');
+    if (first > bn * MAX_HEAD || bn - 1 - last > bn * MAX_TAIL) return none('신호가 기울었거나 진입·이탈 구간이 김');
+    let min = a[first], max = a[first]; for (let i = first; i <= last; i++) { if (a[i] < min) min = a[i]; if (a[i] > max) max = a[i]; }
+    const n = last - first + 1;
+    return { n, excl: total - n, min, max, pp: Math.round((max - min) * 1e6) / 1e6, range: `${ln[bs + first]}~${ln[bs + last]}`, check: '' };
   }
   const f4 = (v) => (v == null ? '' : (Math.round(v * 1e4) / 1e4).toFixed(4));
   // largest P-P per hand × kind; tie -> lower file number (first in sorted order)
@@ -77,7 +93,7 @@
             <label id="vbHandL" hidden><span>파일명에 없는 핸드</span><span class="seg" data-vb="hand"><button type="button" data-v="X1">X1</button><button type="button" data-v="X2">X2</button></span></label>
           </div>
           <div class="vib-act"><span class="hint" id="vbMeta"></span><button type="button" class="btn ghost" id="vbClear">초기화</button></div>
-          <div class="hint vib-rule">MIN-MAX = 파일 안의 (최대값 − 최소값). 절댓값 ${ABN_LIMIT}mm 이상인 값은 센서 범위 초과로 보고 제외합니다.</div>
+          <div class="hint vib-rule">MIN-MAX = 진동 구간의 (최대값 − 최소값). 센서에 들어오고 나가는 구간과 절댓값 ${ABN_LIMIT}mm 이상인 값은 제외합니다.</div>
         </section>
         <section class="fat-card">
           <div class="fat-h"><h3>대시보드 입력값</h3><button type="button" class="btn primary" id="vbUpload" disabled>대시보드에 저장</button></div>
@@ -137,11 +153,12 @@
     { k: 'hand', label: '핸드', w: 72, get: f => f.hand || '미지정', html: f => (f.named ? `<b>${f.hand}</b>` : `<button type="button" class="btn sm${f.hand ? '' : ' danger'}" data-hand="${f.id}" title="눌러서 X1/X2 변경">${f.hand || '선택'}</button>`) },
     { k: 'kind', label: '구분', w: 118, get: f => KLBL[f.kind] || '구분 불가' },
     { k: 'name', label: '파일', w: 300, get: f => f.name },
-    { k: 'pp', label: 'MIN-MAX', w: 122, cls: 'num', get: f => f4(f.pp), sort: f => (f.pp == null ? -1 : f.pp), html: f => `<b>${f4(f.pp) || '-'}</b>${f.top ? ' <em class="mx-tag">최대</em>' : ''}` },
+    { k: 'pp', label: 'MIN-MAX', w: 122, cls: 'num', get: f => (f.check ? '확인 필요' : f4(f.pp)), sort: f => (f.pp == null ? -1 : f.pp), html: f => `<b${f.check ? ' class="ex"' : ''}>${f.check ? '확인 필요' : f4(f.pp) || '-'}</b>${f.top ? ' <em class="mx-tag">최대</em>' : ''}` },
     { k: 'min', label: 'MIN', w: 88, cls: 'num', get: f => f4(f.min), sort: f => (f.min == null ? -99 : f.min) },
     { k: 'max', label: 'MAX', w: 88, cls: 'num', get: f => f4(f.max), sort: f => (f.max == null ? -99 : f.max) },
     { k: 'n', label: '값 개수', w: 92, cls: 'num', get: f => f.n.toLocaleString(), sort: f => f.n },
-    { k: 'excl', label: '제외', w: 72, cls: 'num', get: f => String(f.excl), sort: f => f.excl, html: f => (f.excl ? `<span class="ex">${f.excl}</span>` : '0') },
+    { k: 'excl', label: '제외', w: 72, cls: 'num', get: f => f.excl.toLocaleString(), sort: f => f.excl },
+    { k: 'range', label: '계산 구간(줄)', w: 170, get: f => f.check || f.range },
     { k: 'act', label: '', w: 60, act: 1, html: f => `<button type="button" class="ib" data-rm="${f.id}" title="목록에서 빼기" aria-label="${esc(f.name)} 목록에서 빼기">×</button>` },
   ];
   function paint() {
@@ -159,9 +176,10 @@
     if (st.proj && pre.length === 1 && !matchProj(pre[0], st.proj)) warn.push(`파일명(${pre[0]})과 선택한 프로젝트(${st.proj})가 다릅니다 — 확인하세요`);
     const un = fs.filter(f => !f.hand).length; if (un) warn.push(`파일명에 X1/X2가 없는 파일 ${un}개 — 핸드를 선택해야 저장할 수 있습니다`);
     const nk = fs.filter(f => !f.kind).length; if (nk) warn.push(`LONG/LEFT/SHORT/RIGHT를 알 수 없는 파일 ${nk}개는 제외됩니다`);
-    const bad = fs.filter(f => f.n === 0).length; if (bad) warn.push(`값을 읽지 못한 파일 ${bad}개`);
+    const ck = fs.filter(f => f.check); if (ck.length) warn.push(`확인 필요 ${ck.length}개는 계산에서 빠졌습니다. 원 프로그램에서 확인하세요: ${ck.slice(0, 4).map(f => `${f.hand} ${fileLabel(f)}`.trim()).join(', ')}${ck.length > 4 ? ' 외' : ''}`);
+    const bad = fs.filter(f => f.n === 0 && !f.check).length; if (bad) warn.push(`값을 읽지 못한 파일 ${bad}개`);
     HANDS.forEach(h => KINDS.forEach(([k, l]) => { if (new Set(inCell(h, k).map(f => f.side)).size > 1) warn.push(`${h} ${l}에 두 종류 파일이 함께 있어 그중 큰 값을 사용합니다`); }));
-    const cell = (h, k) => { const f = b[h][k]; const n = inCell(h, k).length; return `<div class="vc${f ? ' on' : ''}"><b>${f ? f4(f.pp) : '-'}</b><small>${f ? `${esc(fileLabel(f))} · ${n}개 중 최대` : '파일 없음'}</small></div>`; };
+    const cell = (h, k) => { const f = b[h][k]; const all = inCell(h, k), n = all.filter(x => x.pp != null).length, c = all.filter(x => x.check).length; return `<div class="vc${f ? ' on' : ''}"><b>${f ? f4(f.pp) : '-'}</b><small>${f ? `${esc(fileLabel(f))} · ${n}개 중 최대${c ? ` · 확인 필요 ${c}개` : ''}` : c ? `확인 필요 ${c}개` : '파일 없음'}</small></div>`; };
     $('#vbSum').innerHTML = fs.length ? `<div class="vib-mx"><span></span>${KINDS.map(([, l]) => `<span class="vl">${l}</span>`).join('')}${HANDS.map(h => `<span class="vhn">${h}</span>${KINDS.map(([k]) => cell(h, k)).join('')}`).join('')}</div>${warn.map(w => `<div class="fat-warn">${esc(w)}</div>`).join('')}` : '<div class="fat-none">진동 CSV를 선택하면 대시보드에 입력할 4개 값이 표시됩니다</div>';
     if (fs.length) root.TGrid($('#vbTbl'), { key: 'vib', cols: TBL(), rows: fs, file: '진동_측정값', sheet: '진동', empty: '표시할 파일이 없습니다', card: { top: ['hand', 'kind'], title: 'pp' } }); else $('#vbTbl').innerHTML = '';
     const up = $('#vbUpload');
